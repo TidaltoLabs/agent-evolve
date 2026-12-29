@@ -2,15 +2,90 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, sanitize_verdict_markers
 from tidaltolabs.agent_llm import BudgetSnapshot
 
 if TYPE_CHECKING:
+    from tidaltolabs.agent_core.checkpoint import ToolRecordReplayInterceptor
+
     from tidaltolabs.agent_evolve.engine import EvolveResult, ProposalOutcome
-    from tidaltolabs.agent_evolve.target import ThreeSetEvaluation
+    from tidaltolabs.agent_evolve.target import ProbeResult, ThreeSetEvaluation
+
+_REPLAY_INT_KEYS: frozenset[str] = frozenset(
+    {
+        "hits",
+        "misses",
+        "real_handler_calls",
+        "fixture_entries",
+        "recorded_calls",
+        "skipped_calls",
+        "total_calls",
+    }
+)
+_REPLAY_FLOAT_KEYS: frozenset[str] = frozenset({"hit_rate"})
+_REPLAY_BOOL_KEYS: frozenset[str] = frozenset({"offline_only"})
+_REPLAY_STR_KEYS: frozenset[str] = frozenset({"on_miss", "fixture_sha256"})
+_REPLAY_STR_LIST_KEYS: frozenset[str] = frozenset({"missed_tools", "unique_tools"})
+_REPLAY_MAX_STR_LEN = 128
+_REPLAY_MAX_LIST_ITEMS = 50
+
+
+def attach_replay_stats_if_missing(
+    probe: ProbeResult,
+    replay_interceptor: ToolRecordReplayInterceptor | None,
+    *,
+    fixture_entries: int | None = None,
+) -> ProbeResult:
+    """当 `probe.replay_stats` 缺失且挂载了录播回放拦截器时自动回填 `stats_dict()`。"""
+    if probe.replay_stats is not None or replay_interceptor is None:
+        return probe
+    raw_stats: dict[str, Any] = dict(replay_interceptor.stats_dict())
+    if fixture_entries is not None:
+        raw_stats["fixture_entries"] = fixture_entries
+    return replace(probe, replay_stats=raw_stats)
+
+
+def sanitize_replay_stats(
+    raw_stats: Mapping[str, Any],
+    *,
+    markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
+) -> dict[str, Any]:
+    """按严格白名单清洗离线录播回放统计字典，严防工具参数或返回值原文泄漏。"""
+    if not isinstance(raw_stats, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for raw_key, val in raw_stats.items():
+        if not isinstance(raw_key, str):
+            continue
+        if raw_key in _REPLAY_INT_KEYS:
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                cleaned[raw_key] = val
+        elif raw_key in _REPLAY_FLOAT_KEYS:
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                cleaned[raw_key] = float(val)
+        elif raw_key in _REPLAY_BOOL_KEYS:
+            if isinstance(val, bool):
+                cleaned[raw_key] = val
+        elif raw_key in _REPLAY_STR_KEYS:
+            if isinstance(val, str):
+                safe_str = sanitize_verdict_markers(val, markers=markers)[:_REPLAY_MAX_STR_LEN]
+                if safe_str:
+                    cleaned[raw_key] = safe_str
+        elif raw_key in _REPLAY_STR_LIST_KEYS:
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+                safe_items: list[str] = []
+                for item in val[:_REPLAY_MAX_LIST_ITEMS]:
+                    if isinstance(item, str):
+                        safe_item = sanitize_verdict_markers(item, markers=markers)[:_REPLAY_MAX_STR_LEN]
+                        if safe_item:
+                            safe_items.append(safe_item)
+                cleaned[raw_key] = safe_items
+    return cleaned
 
 
 def build_token_breakdown(snapshot: BudgetSnapshot) -> dict[str, int]:
@@ -87,7 +162,7 @@ def summarize_proposal_outcome(
     eval_dict = outcome.evaluation.to_dict() if outcome.evaluation is not None else None
     if eval_dict is not None and markers:
         eval_dict = _sanitize_three_set_dict(eval_dict, markers)
-    return {
+    summary: dict[str, Any] = {
         "proposal_id": outcome.proposal_id,
         "dimension": outcome.dimension,
         "status": outcome.status,
@@ -97,6 +172,12 @@ def summarize_proposal_outcome(
         "gate_verdict": gate_dict,
         "eval": eval_dict,
     }
+    if outcome.probe is not None and outcome.probe.replay_stats:
+        eff_markers = markers if markers is not None else DEFAULT_VERDICT_MARKERS
+        safe_replay = sanitize_replay_stats(outcome.probe.replay_stats, markers=eff_markers)
+        if safe_replay:
+            summary["replay_stats"] = safe_replay
+    return summary
 
 
 def pick_best_candidate_eval(outcomes: Sequence[ProposalOutcome]) -> ThreeSetEvaluation | None:
@@ -216,6 +297,44 @@ def format_failure_breakdown_markdown(
     return [f"## {_clean(label)} 失败明细", "", *body_lines]
 
 
+def format_replay_stats_markdown(
+    outcomes: Sequence[ProposalOutcome],
+    *,
+    markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
+) -> list[str]:
+    """将各提案经白名单清洗后的离线录播回放统计渲染为 Markdown 小节。"""
+
+    def _clean(raw: str) -> str:
+        return sanitize_verdict_markers(raw, markers=markers)
+
+    entries: list[tuple[ProposalOutcome, dict[str, Any]]] = []
+    for outcome in outcomes:
+        if outcome.probe is None or not outcome.probe.replay_stats:
+            continue
+        safe_stats = sanitize_replay_stats(outcome.probe.replay_stats, markers=markers)
+        if safe_stats:
+            entries.append((outcome, safe_stats))
+    if not entries:
+        return []
+
+    lines = ["## 离线录播回放统计", ""]
+    for outcome, stats in entries:
+        dim = _clean(outcome.dimension)
+        prop_id = _clean(outcome.proposal_id)
+        parts: list[str] = []
+        for int_key in ("hits", "misses", "real_handler_calls", "fixture_entries"):
+            if int_key in stats:
+                parts.append(f"{int_key}={stats[int_key]}")
+        if stats.get("missed_tools"):
+            missed_fmt = ", ".join(f"`{_clean(tool)}`" for tool in stats["missed_tools"])
+            parts.append(f"missed_tools=[{missed_fmt}]")
+        if not parts:
+            parts.append(", ".join(f"{k}={_clean(str(v))}" for k, v in sorted(stats.items())))
+        lines.append(f"- `{dim}` / `{prop_id}`: " + "，".join(parts))
+    lines.append("")
+    return lines
+
+
 def build_archive_payloads(
     *,
     checkpoint_id: str,
@@ -253,6 +372,10 @@ def build_archive_payloads(
         "shadow_interceptions": len(outcome.shadow_records),
         "retried_validation": outcome.retried_validation,
     }
+    if outcome.probe is not None and outcome.probe.replay_stats:
+        safe_winner_replay = sanitize_replay_stats(outcome.probe.replay_stats, markers=markers)
+        if safe_winner_replay:
+            eval_report["replay_stats"] = safe_winner_replay
     cleaned_rationale = _clean(rationale) if rationale else "无"
     evidence_lines = [
         f"# Checkpoint `{_clean(checkpoint_id)}` 演进证据摘要",
@@ -268,15 +391,19 @@ def build_archive_payloads(
     ]
     evidence_lines.extend(format_failure_breakdown_markdown("基线", baseline_eval, markers=markers))
     evidence_lines.extend(format_failure_breakdown_markdown("入选候选", selected_eval, markers=markers))
+    evidence_lines.extend(format_replay_stats_markdown(outcomes, markers=markers))
     return eval_report, "\n".join(evidence_lines)
 
 
 __all__ = [
+    "attach_replay_stats_if_missing",
     "build_archive_payloads",
     "build_token_breakdown",
     "build_unified_eval_summary",
     "format_failure_breakdown_markdown",
+    "format_replay_stats_markdown",
     "pick_best_candidate_eval",
     "resolve_overfit_suspected",
+    "sanitize_replay_stats",
     "summarize_proposal_outcome",
 ]

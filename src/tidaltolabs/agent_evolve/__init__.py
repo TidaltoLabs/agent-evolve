@@ -85,6 +85,7 @@ from tidaltolabs.agent_evolve.trace_pool import (
 )
 from tidaltolabs.agent_evolve.trace_source import (
     DEFAULT_SENSITIVE_TRACE_KEYS,
+    NETWORK_PRIVACY_TRACE_KEYS,
     SQL_BI_FORBIDDEN_TRACE_KEYS,
     AuthMode,
     FileTraceCursorStore,
@@ -133,6 +134,7 @@ __all__ = [
     "ExperienceLibrary",
     "FileTraceCursorStore",
     "HumanReviewEntry",
+    "NETWORK_PRIVACY_TRACE_KEYS",
     "NO_ENTRY_SENTINEL",
     "OpenAiCompatConfig",
     "OpenAiCompatEvolveClient",

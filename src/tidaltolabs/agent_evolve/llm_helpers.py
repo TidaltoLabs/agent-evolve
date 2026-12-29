@@ -57,6 +57,23 @@ def _parse_token_usage(raw_usage: Mapping[str, Any] | None) -> TokenUsage:
     )
 
 
+def _extract_delta_text(raw: Any) -> str:
+    """兼容纯字符串与多模态片段列表（`str` 或含字符串 `text` 的 `Mapping`）的文本提取。"""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                text_val = item.get("text")
+                if isinstance(text_val, str):
+                    parts.append(text_val)
+        return "".join(parts)
+    return ""
+
+
 @dataclass(frozen=True, kw_only=True)
 class OpenAiCompatConfig:
     """OpenAI 兼容内部 LLM 端点配置（强制 SSRF / 同源与流式响应体积上限）。"""
@@ -67,6 +84,7 @@ class OpenAiCompatConfig:
     endpoint_path: str = "/v1/chat/completions"
     allow_insecure_http: bool = False
     reasoning_effort: str | None = None
+    service_tier: str | None = None
     downgrade_chain: tuple[str, ...] = ("xhigh", "high")
     timeout_sec: float = 120.0
     max_response_bytes: int = 16_777_216
@@ -76,6 +94,8 @@ class OpenAiCompatConfig:
         validate_endpoint_path(self.endpoint_path)
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("OpenAiCompatConfig.model 不能为空")
+        if self.service_tier is not None and (not isinstance(self.service_tier, str) or not self.service_tier.strip()):
+            raise ValueError("OpenAiCompatConfig.service_tier 若指定则必须为非空白字符串")
         if (
             isinstance(self.timeout_sec, bool)
             or not isinstance(self.timeout_sec, (int, float))
@@ -95,9 +115,16 @@ class OpenAiCompatResponse:
 
     content: str
     usage: TokenUsage
+    reasoning_content: str = ""
+    finish_reason: str | None = None
     reasoning_effort_used: str | None = None
     downgraded: bool = False
     model: str | None = None
+
+    @property
+    def is_length_truncated(self) -> bool:
+        """返回响应是否因达到最大输出长度（`finish_reason == 'length'`）而被截断。"""
+        return self.finish_reason == "length"
 
 
 class _StreamAttemptError(Exception):
@@ -198,6 +225,8 @@ class OpenAiCompatEvolveClient:
             payload["reasoning_effort"] = effort
         else:
             payload.pop("reasoning_effort", None)
+        if self.config.service_tier is not None:
+            payload["service_tier"] = self.config.service_tier.strip()
         return payload
 
     def _handle_sse_line(
@@ -228,11 +257,18 @@ class OpenAiCompatEvolveClient:
         if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)) and choices:
             first = choices[0]
             if isinstance(first, Mapping):
+                raw_finish = first.get("finish_reason")
+                if isinstance(raw_finish, str) and raw_finish:
+                    state["finish_reason"] = raw_finish
                 delta = first.get("delta")
                 if isinstance(delta, Mapping):
-                    delta_content = delta.get("content")
-                    if isinstance(delta_content, str):
+                    delta_content = _extract_delta_text(delta.get("content"))
+                    if delta_content:
                         content_parts.append(delta_content)
+                    delta_reasoning = _extract_delta_text(delta.get("reasoning_content"))
+                    if delta_reasoning:
+                        reasoning_parts: list[str] = state.setdefault("reasoning_parts", [])
+                        reasoning_parts.append(delta_reasoning)
         raw_usage = chunk_obj.get("usage")
         if isinstance(raw_usage, Mapping):
             prev = state["usage"]
@@ -255,8 +291,8 @@ class OpenAiCompatEvolveClient:
         client: httpx.AsyncClient,
         payload: dict[str, Any],
         headers: dict[str, str],
-    ) -> tuple[str, TokenUsage, str | None, int | None]:
-        """发送单次流式请求；若遇 HTTP 504 返回 `(..., status_code=504)` 交由上层判定降档。"""
+    ) -> tuple[str, str, str | None, TokenUsage, str | None, int | None]:
+        """发送单次流式请求（兼容非流式 JSON 容错）；遇 HTTP 504 返回 `status_code=504` 交由上层降档。"""
         req = client.build_request("POST", self._endpoint_path, json=payload, headers=headers)
         assert_same_origin(self._base_origin, req.url)
         try:
@@ -275,7 +311,7 @@ class OpenAiCompatEvolveClient:
                     response=httpx.Response(resp.status_code),
                 )
             if resp.status_code == 504:
-                return "", TokenUsage(), None, 504
+                return "", "", None, TokenUsage(), None, 504
             if resp.status_code >= 400:
                 # 构造不含 Authorization 凭据头的错误对象
                 raise httpx.HTTPStatusError(
@@ -283,8 +319,52 @@ class OpenAiCompatEvolveClient:
                     request=httpx.Request(req.method, req.url),
                     response=httpx.Response(resp.status_code),
                 )
+
+            content_type = resp.headers.get("content-type", "").lower()
+            if "application/json" in content_type and "text/event-stream" not in content_type:
+                chunks: list[bytes] = []
+                total_bytes = 0
+                try:
+                    async for raw_chunk in resp.aiter_bytes():
+                        total_bytes += len(raw_chunk)
+                        if total_bytes > self.config.max_response_bytes:
+                            raise ValueError(
+                                f"OpenAI-compatible JSON response exceeds max_response_bytes "
+                                f"({self.config.max_response_bytes})"
+                            )
+                        chunks.append(raw_chunk)
+                except httpx.TimeoutException as exc:
+                    raise _StreamAttemptError(exc, TokenUsage()) from exc
+                body_obj = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+                if not isinstance(body_obj, Mapping):
+                    raise ValueError("OpenAI-compatible non-stream JSON response must be an object")
+                raw_model = body_obj.get("model")
+                model_val = raw_model if isinstance(raw_model, str) and raw_model else None
+                raw_usage = body_obj.get("usage")
+                usage_val = _parse_token_usage(raw_usage if isinstance(raw_usage, Mapping) else None)
+                json_content = ""
+                json_reasoning = ""
+                json_finish: str | None = None
+                choices = body_obj.get("choices")
+                if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)) and choices:
+                    first = choices[0]
+                    if isinstance(first, Mapping):
+                        raw_finish = first.get("finish_reason")
+                        if isinstance(raw_finish, str) and raw_finish:
+                            json_finish = raw_finish
+                        message = first.get("message")
+                        if isinstance(message, Mapping):
+                            json_content = _extract_delta_text(message.get("content"))
+                            json_reasoning = _extract_delta_text(message.get("reasoning_content"))
+                return json_content, json_reasoning, json_finish, usage_val, model_val, None
+
             content_parts: list[str] = []
-            state: dict[str, Any] = {"model": None, "usage": None}
+            state: dict[str, Any] = {
+                "model": None,
+                "usage": None,
+                "reasoning_parts": [],
+                "finish_reason": None,
+            }
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             buffer = ""
             total_bytes = 0
@@ -323,6 +403,8 @@ class OpenAiCompatEvolveClient:
 
             return (
                 "".join(content_parts),
+                "".join(state["reasoning_parts"]),
+                state["finish_reason"],
                 _parse_token_usage(state["usage"]),
                 state["model"],
                 None,
@@ -362,7 +444,14 @@ class OpenAiCompatEvolveClient:
                     extra_body=extra_body,
                 )
                 try:
-                    content, usage, model_name, status_504 = await self._stream_once(client, payload, headers)
+                    (
+                        content,
+                        reasoning_content,
+                        finish_reason,
+                        usage,
+                        model_name,
+                        status_504,
+                    ) = await self._stream_once(client, payload, headers)
                 except _StreamAttemptError as attempt_err:
                     # 降档重试或最终抛错前先记入本轮已消耗的局部 usage 与 1 次调用；超预算立即熔断
                     if eff_guard is not None:
@@ -403,6 +492,8 @@ class OpenAiCompatEvolveClient:
                 return OpenAiCompatResponse(
                     content=content,
                     usage=usage,
+                    reasoning_content=reasoning_content,
+                    finish_reason=finish_reason,
                     reasoning_effort_used=current_effort,
                     downgraded=downgraded,
                     model=model_name,

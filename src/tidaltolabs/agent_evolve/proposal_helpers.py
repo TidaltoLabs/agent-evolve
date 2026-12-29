@@ -21,28 +21,32 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DO
 _JSON_TYPED_FENCE_RE = re.compile(r"```json\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
 
 
-def strip_think_blocks(text: str) -> str:
-    """剥离多段、多行大小写不敏感 `<think>...</think>` 思考块及未闭合尾部 `<think>...` 块。
+def strip_think_blocks(text: str, *, drop_unclosed: bool = True) -> str:
+    """剥离多段、多行大小写不敏感 `<think>...</think>` 思考块及可选未闭合尾部 `<think>...` 块。
 
-    采用线性词法扫描支持嵌套 `<think>` 标签，避免正则回溯风险。
+    采用线性词法扫描支持嵌套 `<think>` 标签，避免正则回溯风险；
+    当 `drop_unclosed=False` 时仅剥离已闭合块并保留末尾未闭合 `<think>` 片段。
     """
     if not text:
         return ""
     parts: list[str] = []
     cursor = 0
     depth = 0
+    open_start: int | None = None
     for match in _THINK_TAG_RE.finditer(text):
         token = match.group(0)
         is_closing = token.startswith("</")
         if not is_closing:
             if depth == 0:
                 parts.append(text[cursor : match.start()])
+                open_start = match.start()
             depth += 1
             cursor = match.end()
         else:
             if depth > 0:
                 depth -= 1
                 if depth == 0:
+                    open_start = None
                     cursor = match.end()
             else:
                 # 游离闭合标签保留原文，避免误删正文
@@ -50,12 +54,22 @@ def strip_think_blocks(text: str) -> str:
                 cursor = match.end()
     if depth == 0:
         parts.append(text[cursor:])
+    elif not drop_unclosed and open_start is not None:
+        parts.append(text[open_start:])
     return "".join(parts).strip()
 
 
-def _iter_balanced_json_objects(text: str) -> list[str]:
-    """扫描文本中所有顶层括号平衡且尊重字符串转义的 `{...}` 候选片段。"""
-    candidates: list[str] = []
+def _first_think_open_pos(text: str) -> int | None:
+    """返回文本中首个非闭合 `<think...>` 标签的起始偏移；不存在则返回 `None`。"""
+    for match in _THINK_TAG_RE.finditer(text):
+        if not match.group(0).startswith("</"):
+            return match.start()
+    return None
+
+
+def _iter_balanced_json_objects_with_pos(text: str) -> list[tuple[int, str]]:
+    """扫描文本中所有顶层括号平衡且尊重字符串转义的 `(起始偏移, {...})` 候选片段。"""
+    candidates: list[tuple[int, str]] = []
     length = len(text)
     idx = 0
     while idx < length:
@@ -84,7 +98,7 @@ def _iter_balanced_json_objects(text: str) -> list[str]:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        candidates.append(text[start : pos + 1])
+                        candidates.append((start, text[start : pos + 1]))
                         idx = pos + 1
                         break
             pos += 1
@@ -94,26 +108,17 @@ def _iter_balanced_json_objects(text: str) -> list[str]:
     return candidates
 
 
-def extract_json_object(text: str) -> dict[str, Any]:
-    """从模型输出中提取并解析首个合法 JSON 对象（`dict`）。
-
-    自动剥离 `<think>` 块，优先识别 ```` ```json ```` / ```` ``` ```` 代码围栏，
-    否则扫描首个括号平衡的 `{...}` 对象；若解析结果非 `dict` 或未找到合法对象则抛 `ValueError`。
-    """
-    cleaned = strip_think_blocks(text)
-    if not cleaned:
-        raise ValueError("模型输出为空，无法提取 JSON 对象")
-
-    # 1. 优先尝试显式 json 围栏，再尝试通用代码块围栏
-    fence_candidates: list[str] = [m.group(1).strip() for m in _JSON_TYPED_FENCE_RE.finditer(cleaned)]
-    for match in _JSON_FENCE_RE.finditer(cleaned):
-        body = match.group(1).strip()
-        if body not in fence_candidates:
-            fence_candidates.append(body)
-
+def _extract_json_from_fences(text: str, *, before_pos: int | None = None) -> dict[str, Any] | None:
+    """按显式 `json` 围栏优先、通用围栏其次的顺序提取合法 JSON 对象。"""
+    fence_candidates: list[str] = []
+    for regex in (_JSON_TYPED_FENCE_RE, _JSON_FENCE_RE):
+        for match in regex.finditer(text):
+            if before_pos is not None and match.start() >= before_pos:
+                continue
+            body = match.group(1).strip()
+            if body and body not in fence_candidates:
+                fence_candidates.append(body)
     for block in fence_candidates:
-        if not block:
-            continue
         try:
             parsed = json.loads(block)
         except ValueError:
@@ -121,25 +126,85 @@ def extract_json_object(text: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
         raise ValueError(f"代码块内 JSON 解析结果必须为对象（dict），实际为 {type(parsed).__name__}")
+    return None
 
-    # 2. 若整体文本本身即为合法 JSON，严格要求其类型为 dict（如 JSON 数组应直接拒收）
+
+def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
+    """尝试将整段文本解析为 JSON；非 JSON 返回 `None`，合法非 `dict` 立即抛 `ValueError`。"""
     try:
-        whole_parsed = json.loads(cleaned)
+        parsed = json.loads(text)
     except ValueError:
-        whole_parsed = None
-    else:
-        if isinstance(whole_parsed, dict):
-            return whole_parsed
-        raise ValueError(f"JSON 解析结果必须为对象（dict），实际为 {type(whole_parsed).__name__}")
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    raise ValueError(f"JSON 解析结果必须为对象（dict），实际为 {type(parsed).__name__}")
 
-    # 3. 退回扫描首个可解析的括号平衡 `{...}` 片段
-    for raw_obj in _iter_balanced_json_objects(cleaned):
+
+def _extract_balanced_json_dict(text: str, *, before_pos: int | None = None) -> dict[str, Any] | None:
+    """从括号平衡片段中提取首个合法 JSON 对象（可选限定起始偏移早于 `before_pos`）。"""
+    for start, raw_obj in _iter_balanced_json_objects_with_pos(text):
+        if before_pos is not None and start >= before_pos:
+            break
         try:
             parsed = json.loads(raw_obj)
         except ValueError:
             continue
         if isinstance(parsed, dict):
             return parsed
+    return None
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    """从模型输出中提取并解析首个合法 JSON 对象（`dict`）。
+
+    采用四段解析顺序防止 JSON 字符串字面量中的 `<think>` 被误删，同时阻止 `<think>` 内草稿泄漏：
+    1. 原始整体 JSON 快路径；
+    2. 起始位置早于首个 `<think>` 的原始代码围栏；
+    3. 仅剥离已闭合 `<think>...</think>` 后的整体 JSON / 受限围栏 / 括号平衡扫描；
+    4. 剥离全部（含尾部未闭合）`<think>` 后的经典兜底提取。
+    """
+    raw_stripped = text.strip() if text else ""
+    if not raw_stripped:
+        raise ValueError("模型输出为空，无法提取 JSON 对象")
+
+    # Path 1: 原始整体 JSON 快路径（保留字符串内任何 <think> 字面量）
+    whole_raw = _try_parse_whole_json_dict(raw_stripped)
+    if whole_raw is not None:
+        return whole_raw
+
+    # Path 2: 早于首个非闭合 <think> 的原始代码围栏（阻断前置思考块内草稿围栏）
+    raw_think_pos = _first_think_open_pos(text)
+    fence_raw = _extract_json_from_fences(text, before_pos=raw_think_pos)
+    if fence_raw is not None:
+        return fence_raw
+
+    # Path 3: 仅剥离已闭合 <think>...</think>，覆盖 JSON 内含 <think> 字面量的场景
+    keep_unclosed = strip_think_blocks(text, drop_unclosed=False)
+    if keep_unclosed:
+        whole_keep = _try_parse_whole_json_dict(keep_unclosed)
+        if whole_keep is not None:
+            return whole_keep
+        unclosed_pos = _first_think_open_pos(keep_unclosed)
+        fence_keep = _extract_json_from_fences(keep_unclosed, before_pos=unclosed_pos)
+        if fence_keep is not None:
+            return fence_keep
+        balanced_keep = _extract_balanced_json_dict(keep_unclosed, before_pos=unclosed_pos)
+        if balanced_keep is not None:
+            return balanced_keep
+
+    # Path 4: 经典尾部未闭合兜底（围栏 -> 整体 JSON -> 括号平衡扫描）
+    cleaned = strip_think_blocks(text, drop_unclosed=True)
+    if not cleaned:
+        raise ValueError("模型输出为空，无法提取 JSON 对象")
+    fence_cleaned = _extract_json_from_fences(cleaned)
+    if fence_cleaned is not None:
+        return fence_cleaned
+    whole_cleaned = _try_parse_whole_json_dict(cleaned)
+    if whole_cleaned is not None:
+        return whole_cleaned
+    balanced_cleaned = _extract_balanced_json_dict(cleaned)
+    if balanced_cleaned is not None:
+        return balanced_cleaned
 
     raise ValueError("未能从模型输出中提取合法 JSON 对象（dict）")
 

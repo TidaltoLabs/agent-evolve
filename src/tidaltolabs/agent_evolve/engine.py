@@ -12,10 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from tidaltolabs.agent_core import (
-    HarnessCheckpoint,
-    ShadowWriteInterceptor,
-)
+from tidaltolabs.agent_core import HarnessCheckpoint, ShadowWriteInterceptor
 from tidaltolabs.agent_core.checkpoint import (
     HarnessBundle,
     ShadowCallRecord,
@@ -37,6 +34,7 @@ from tidaltolabs.agent_eval import (
 from tidaltolabs.agent_llm import BudgetSnapshot, EvolveBudgetGuard, TokenUsage
 
 from tidaltolabs.agent_evolve._summary_helpers import (
+    attach_replay_stats_if_missing,
     build_archive_payloads,
     pick_best_candidate_eval,
 )
@@ -421,6 +419,8 @@ class EvolveEngine:
             cases,
             **probe_kwargs,
         )
+        fixture_entries = len(self.config.replay_fixture.entries) if self.config.replay_fixture is not None else None
+        probe = attach_replay_stats_if_missing(probe, replay_interceptor, fixture_entries=fixture_entries)
         budget.record(probe.usage, cost_usd=probe.cost_usd, calls=1)
         shadow_records = interceptor.records or probe.shadow_records
 

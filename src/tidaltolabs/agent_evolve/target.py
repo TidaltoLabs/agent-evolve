@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import (
@@ -179,6 +180,16 @@ class ProbeResult:
     avg_steps: float = 0.0
     notes: str = ""
     unsafe_reason: str | None = None
+    replay_stats: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.replay_stats is not None:
+            if not isinstance(self.replay_stats, Mapping):
+                raise TypeError(
+                    f"ProbeResult.replay_stats 必须为 Mapping 或 None，实际为 {type(self.replay_stats).__name__}"
+                )
+            # 浅冻结回放统计映射，防止调用方原地篡改
+            object.__setattr__(self, "replay_stats", MappingProxyType(dict(self.replay_stats)))
 
     @property
     def pass_rate(self) -> float:

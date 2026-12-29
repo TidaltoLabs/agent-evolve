@@ -54,6 +54,13 @@ SQL_BI_FORBIDDEN_TRACE_KEYS: tuple[str, ...] = (
     "rows",
     "raw_rows",
 )
+NETWORK_PRIVACY_TRACE_KEYS: tuple[str, ...] = (
+    "ip",
+    "client_ip",
+    "remote_addr",
+    "x_forwarded_for",
+    "user_agent",
+)
 
 _METADATA_HOSTS: frozenset[str] = frozenset(
     {
@@ -654,6 +661,7 @@ __all__ = [
     "AuthMode",
     "DEFAULT_SENSITIVE_TRACE_KEYS",
     "FileTraceCursorStore",
+    "NETWORK_PRIVACY_TRACE_KEYS",
     "RestTraceSource",
     "RestTraceSourceConfig",
     "SQL_BI_FORBIDDEN_TRACE_KEYS",
