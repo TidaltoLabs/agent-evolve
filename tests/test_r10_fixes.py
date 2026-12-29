@@ -615,3 +615,58 @@ def test_p2_5_default_sensitive_trace_keys_expanded() -> None:
     )
     assert [c.case_id for c in accepted] == ["ok"]
     assert dropped == 3
+
+
+def test_p1_4r_library_reload_and_human_review_after_domain_heal(tmp_path: Path) -> None:
+    """domain 经自愈重写后，重启实例仍须从可信目录名恢复映射并正常回流人工批注。"""
+    lib = ExperienceLibrary(tmp_path, "rt_p14r")
+    dom_dir = lib.library_dir / "rubric_check"
+    dom_dir.mkdir(parents=True, exist_ok=True)
+    (dom_dir / "entries.jsonl").write_text(
+        json.dumps(
+            {
+                "kind": "experience",
+                "entry_id": "e-clean-1",
+                "domain": "rubric_check",
+                "checkpoint_id": "ckpt-clean-1",
+                "epoch_id": "ep-clean-1",
+                "attribution": "no_observed_effect",
+                "dimension": "DOM",
+                "summary": "干净条目摘要",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    lib.rebuild_index()
+    healed_entry = json.loads((dom_dir / "entries.jsonl").read_text(encoding="utf-8").strip())
+    assert healed_entry["domain"] == "[verdict_term]_check"
+
+    reloaded = ExperienceLibrary(tmp_path, "rt_p14r")
+    review = reloaded.record_human_review("ckpt-clean-1", False, "note")
+    assert review.domain == "rubric_check"
+    LeakageTripwire.assert_no_verdict_markers(reloaded.library_dir)
+
+    # 兜底：若缓存中的 domain 已非法，必须安全回落至 general 而非抛 ValueError
+    reloaded._ckpt_domain_map["ckpt-invalid-dom"] = "[verdict_term]_check"
+    fallback_review = reloaded.record_human_review("ckpt-invalid-dom", False, "fallback note")
+    assert fallback_review.domain == "general"
+    LeakageTripwire.assert_no_verdict_markers(reloaded.library_dir)
+
+
+def test_p2_8_sanitize_three_set_dict_accumulates_colliding_keys() -> None:
+    """failure_breakdown 键清洗碰撞时须累加计数，避免覆写丢失失败数。"""
+    from tidaltolabs.agent_evolve._summary_helpers import _sanitize_three_set_dict
+
+    sanitized = _sanitize_three_set_dict(
+        {
+            "diag": {
+                "name": "diag",
+                "failure_breakdown": {"err_SK1": 2, "err_SK2": 3},
+            }
+        },
+        markers=("SK1", "SK2"),
+    )
+    assert sanitized["diag"]["failure_breakdown"] == {"err_[verdict_term]": 5}

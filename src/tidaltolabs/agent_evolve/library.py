@@ -156,7 +156,12 @@ class ExperienceLibrary:
 
     def _load_checkpoint_domain_index(self) -> None:
         for domain_dir in sorted(self.library_dir.iterdir()):
-            if not domain_dir.is_dir():
+            if (
+                not domain_dir.is_dir()
+                or domain_dir.is_symlink()
+                or ".." in domain_dir.name
+                or not _DOMAIN_RE.fullmatch(domain_dir.name)
+            ):
                 continue
             entries_file = domain_dir / "entries.jsonl"
             if not entries_file.is_file():
@@ -169,9 +174,9 @@ class ExperienceLibrary:
                 except ValueError:
                     continue
                 ckpt_id = item.get("checkpoint_id")
-                dom = item.get("domain")
-                if isinstance(ckpt_id, str) and isinstance(dom, str) and ckpt_id:
-                    self._ckpt_domain_map[ckpt_id] = dom
+                if isinstance(ckpt_id, str) and ckpt_id:
+                    # 仅信任通过目录名校验的 domain_dir.name，避免读回 _heal_jsonl_file 清洗后的占位串
+                    self._ckpt_domain_map[ckpt_id] = domain_dir.name
 
     def _append_jsonl(self, path: Path, payload: Mapping[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +231,18 @@ class ExperienceLibrary:
         reviewer: str = "human",
     ) -> HumanReviewEntry:
         """将人工审批或驳回批注结构化写回对应领域经验库，并动态重建 `INDEX.md`。"""
-        target_domain = domain or self._ckpt_domain_map.get(checkpoint_id) or "general"
+        if domain:
+            target_domain = domain
+        else:
+            cached_domain = self._ckpt_domain_map.get(checkpoint_id)
+            if (
+                cached_domain is not None
+                and ".." not in cached_domain
+                and _DOMAIN_RE.fullmatch(cached_domain)
+            ):
+                target_domain = cached_domain
+            else:
+                target_domain = "general"
         review = HumanReviewEntry(
             checkpoint_id=checkpoint_id,
             domain=target_domain,

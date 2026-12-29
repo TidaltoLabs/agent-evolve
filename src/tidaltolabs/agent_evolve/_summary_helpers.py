@@ -48,9 +48,12 @@ def _sanitize_three_set_dict(eval_dict: dict[str, Any], markers: Sequence[str]) 
             cleaned_set["name"] = sanitize_verdict_markers(cleaned_set["name"], markers=markers)
         raw_fb = cleaned_set.get("failure_breakdown")
         if isinstance(raw_fb, dict):
-            cleaned_set["failure_breakdown"] = {
-                sanitize_verdict_markers(str(k), markers=markers): v for k, v in raw_fb.items()
-            }
+            cleaned_fb: dict[str, int] = {}
+            for k, v in raw_fb.items():
+                safe_k = sanitize_verdict_markers(str(k), markers=markers)
+                # 键名清洗后可能碰撞合并，按累加保留完整失败计数
+                cleaned_fb[safe_k] = cleaned_fb.get(safe_k, 0) + v
+            cleaned_set["failure_breakdown"] = cleaned_fb
         raw_notes = cleaned_set.get("sample_notes")
         if isinstance(raw_notes, list):
             cleaned_set["sample_notes"] = [_sanitize_note_value(note, markers) for note in raw_notes]
