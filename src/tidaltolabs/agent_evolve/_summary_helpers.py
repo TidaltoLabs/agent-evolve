@@ -84,13 +84,14 @@ def sanitize_replay_stats(
             if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 cleaned[raw_key] = val
         elif raw_key in _REPLAY_FLOAT_KEYS:
-            if (
-                isinstance(val, (int, float))
-                and not isinstance(val, bool)
-                and math.isfinite(val)
-                and 0.0 <= float(val) <= 1.0
-            ):
-                cleaned[raw_key] = float(val)
+            try:
+                if isinstance(val, int) and not isinstance(val, bool):
+                    if val in (0, 1):
+                        cleaned[raw_key] = float(val)
+                elif isinstance(val, float) and math.isfinite(val) and 0.0 <= val <= 1.0:
+                    cleaned[raw_key] = val
+            except OverflowError:
+                continue
         elif raw_key in _REPLAY_BOOL_KEYS:
             if isinstance(val, bool):
                 cleaned[raw_key] = val

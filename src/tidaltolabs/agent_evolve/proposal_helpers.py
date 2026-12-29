@@ -17,16 +17,36 @@ from tidaltolabs.agent_core.checkpoint import HarnessBundle
 from tidaltolabs.agent_evolve.engine import EvolveProposal, ProposalDimension
 
 _THINK_START_RE = re.compile(r"<(/?)think(?=\s|/?>)", re.IGNORECASE)
-_FENCE_OPEN_RE = re.compile(r"```(?:json\b(?=\s|\{)|(?=\s|\{))\s*", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"(?P<ticks>`{3,})[ \t]*(?P<lang>[A-Za-z0-9_+-]*)[ \t]*")
+_FENCE_CLOSE_LINE_RE = re.compile(r"(?m)^[ \t]*(?P<ticks>`{3,})[ \t]*(?:\r?\n|$)")
 _SCAN_TRIGGER_RE = re.compile(r"[<`{]")
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _find_tag_close_gt(text: str, start: int) -> int:
+    """从标签属性区起点线性定位闭合 `>`，跳过成对单/双引号内的字符。"""
+    quote: str | None = None
+    pos = start
+    length = len(text)
+    while pos < length:
+        ch = text[pos]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch == '"' or ch == "'":
+            quote = ch
+        elif ch == ">":
+            return pos
+        pos += 1
+    return -1
 
 
 def _build_think_tag(text: str, match: re.Match[str]) -> tuple[int, int, bool, bool]:
     """根据 `_THINK_START_RE` 匹配结果线性定位闭合 `>` 并返回标签四元组。"""
     is_closing = bool(match.group(1))
-    gt = text.find(">", match.end())
+    gt = _find_tag_close_gt(text, match.end())
     if gt == -1:
-        # 尾部存在未闭合 `<think` 标签且后续无 `>`，直接收敛至文本末尾以消除 O(n²) 回溯
+        # 尾部存在未闭合 `<think` 标签或未闭合属性引号，直接收敛至文本末尾以消除 O(n²) 回溯
         return (match.start(), len(text), is_closing, False)
     is_self_closing = (not is_closing) and text[match.end() : gt].rstrip().endswith("/")
     return (match.start(), gt + 1, is_closing, is_self_closing)
@@ -130,13 +150,98 @@ def _first_think_open_pos(text: str) -> int | None:
         scan_pos = tag_end
 
 
-def _find_balanced_json_object(text: str, start: int) -> tuple[str, int] | None:
-    """从 `text[start] == '{'` 起扫描尊重 JSON 字符串与转义的完整 `{...}` 片段。"""
+def _is_line_leading_whitespace(text: str, pos: int) -> bool:
+    """判断偏移 `pos` 之前至行首是否仅包含水平空白。"""
+    idx = pos - 1
+    while idx >= 0:
+        ch = text[idx]
+        if ch == "\n" or ch == "\r":
+            return True
+        if ch != " " and ch != "\t":
+            return False
+        idx -= 1
+    return True
+
+
+def _match_fence_open(
+    text: str,
+    pos: int,
+    *,
+    line_end_cache: list[int] | None = None,
+) -> tuple[int, str, int, bool] | None:
+    """在 `pos` 处匹配开围栏（兼容 3+ 反引号与可选语言标识），避免对无换行长行反复扫至行尾。
+
+    返回 `(fence_len, lower_lang, body_start, is_multiline)`；不构成开围栏则返回 `None`。
+    """
+    match = _FENCE_OPEN_RE.match(text, pos)
+    if match is None:
+        return None
+    fence_len = len(match.group("ticks"))
+    lang = match.group("lang").lower()
+    after_ws = match.end()
     length = len(text)
-    depth = 0
+
+    if after_ws < length and text[after_ws] in ("\r", "\n"):
+        after_line = after_ws
+        if text[after_line] == "\r":
+            after_line += 1
+        if after_line < length and text[after_line] == "\n":
+            after_line += 1
+        return (fence_len, lang, after_line, True)
+
+    if after_ws >= length:
+        return None
+
+    # 空语言或 json 围栏：兼容紧凑单行 `{...}` / `[...]`（无须扫至行尾）
+    if (not lang or lang == "json") and text[after_ws] in ("{", "["):
+        return (fence_len, lang, after_ws, False)
+
+    if not lang:
+        return None
+
+    # 带有 info string 的多行围栏（如 ` ```python title\n `）或单行非 JSON 围栏：缓存当前行尾避免 O(n²)
+    if line_end_cache is not None and line_end_cache[0] >= after_ws:
+        nl = line_end_cache[1]
+    else:
+        nl = text.find("\n", after_ws)
+        if line_end_cache is not None:
+            line_end_cache[0] = nl if nl != -1 else length
+            line_end_cache[1] = nl
+    if nl != -1:
+        # 仅在确实为多行头（非 JSON 或 json 带 info string）时作为开围栏
+        return (fence_len, lang, nl + 1, True)
+    if lang != "json" and text.find("`" * fence_len, after_ws) != -1:
+        return (fence_len, lang, after_ws, False)
+    return None
+
+
+def _find_fence_close_line(text: str, start: int, fence_len: int) -> tuple[int, int] | None:
+    """从 `start` 起线性查找至少 `fence_len` 个反引号构成的独占闭合围栏行。"""
+    scan = start
+    while True:
+        close_match = _FENCE_CLOSE_LINE_RE.search(text, scan)
+        if close_match is None:
+            return None
+        if len(close_match.group("ticks")) >= fence_len:
+            return (close_match.start(), close_match.end())
+        scan = close_match.end()
+
+
+def _build_brace_match_map(text: str, start: int = 0) -> dict[int, int]:
+    """单遍线性 `O(n)` 构建 `{` 到闭合 `}` 末尾偏移（开区间）的配对表。
+
+    仅在 `stack` 非空时进入 JSON 字符串引号状态，避免普通散文中的孤立 `"` 吞掉后续合法 JSON；
+    在字符串外跳过 `<think>` 块与非 JSON 代码围栏，避免块内未闭合引号污染后续配对。
+    """
+    matched: dict[int, int] = {}
+    stack: list[int] = []
     in_string = False
     escaped = False
+    in_fence_len = 0
+    in_fence_is_json = False
+    line_end_cache = [-1, -1]
     pos = start
+    length = len(text)
     while pos < length:
         ch = text[pos]
         if in_string:
@@ -146,17 +251,72 @@ def _find_balanced_json_object(text: str, start: int) -> tuple[str, int] | None:
                 escaped = True
             elif ch == '"':
                 in_string = False
-        else:
-            if ch == '"':
+            pos += 1
+            continue
+
+        if ch == '"':
+            if stack:
                 in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return (text[start : pos + 1], pos + 1)
+            pos += 1
+            continue
+        if ch == "{":
+            stack.append(pos)
+            pos += 1
+            continue
+        if ch == "}":
+            if stack:
+                open_idx = stack.pop()
+                matched[open_idx] = pos + 1
+            pos += 1
+            continue
+        if ch == "<":
+            tag = _match_think_tag_at(text, pos)
+            if tag is not None:
+                _, tag_end, is_closing, is_self_closing = tag
+                if is_self_closing or is_closing:
+                    pos = tag_end
+                    continue
+                after_think = _skip_think_block(text, tag_end)
+                if after_think is None:
+                    # 遇未闭合 `<think>` 立即停止建表，阻止草稿对象被匹配
+                    break
+                pos = after_think
+                continue
+        elif ch == "`":
+            if in_fence_len > 0 and in_fence_is_json and _is_line_leading_whitespace(text, pos):
+                close_line = _FENCE_CLOSE_LINE_RE.match(text, pos)
+                if close_line is not None and len(close_line.group("ticks")) >= in_fence_len:
+                    in_fence_len = 0
+                    in_fence_is_json = False
+                    pos = close_line.end()
+                    continue
+            fence = _match_fence_open(text, pos, line_end_cache=line_end_cache)
+            if fence is not None:
+                fence_len, lang, body_start, is_multiline = fence
+                if lang and lang != "json":
+                    if is_multiline:
+                        close_match = _find_fence_close_line(text, body_start, fence_len)
+                        if close_match is None:
+                            break
+                        pos = close_match[1]
+                        continue
+                    inline_close = text.find("`" * fence_len, body_start)
+                    if inline_close != -1:
+                        pos = inline_close + fence_len
+                        continue
+                else:
+                    if is_multiline:
+                        in_fence_len = fence_len
+                        in_fence_is_json = True
+                    pos = body_start
+                    continue
+            tick_end = pos + 1
+            while tick_end < length and text[tick_end] == "`":
+                tick_end += 1
+            pos = tick_end
+            continue
         pos += 1
-    return None
+    return matched
 
 
 def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
@@ -191,9 +351,13 @@ def _scan_json_dict(
     *,
     allow_fences: bool = True,
     collect_outside: list[str] | None = None,
+    brace_cache: list[dict[int, int]] | None = None,
 ) -> tuple[dict[str, Any] | None, bool, int]:
     """线性扫描感知 `<think>`、代码围栏与 JSON 字符串；返回 `(首个合法 dict, 是否遇未闭合 <think>, 恢复偏移)`。"""
     end = len(text) if limit is None else limit
+    cache = brace_cache if brace_cache is not None else []
+    min_unclosed_fence_len: int | None = None
+    line_end_cache = [-1, -1]
     pos = start
     while pos < end:
         match = _SCAN_TRIGGER_RE.search(text, pos, end)
@@ -230,45 +394,79 @@ def _scan_json_dict(
             continue
 
         if ch == "`" and allow_fences:
-            fence_match = _FENCE_OPEN_RE.match(text, hit)
-            if fence_match is not None:
-                body_start = fence_match.end()
-                close_idx = text.find("```", body_start)
-                if close_idx != -1:
-                    direct = _try_parse_fence_dict(text, body_start, close_idx)
-                    if direct is not None:
-                        return direct, False, close_idx + 3
-                    # 正文解析失败（如字符串内含 ``` 提前截断）：
-                    # 先在围栏内做尊重 JSON 字符串与 `<think>` 的平衡对象扫描，跳过闭合反引号避免误当新开围栏
-                    inner_found, unclosed, resume_pos = _scan_json_dict(
-                        text,
-                        body_start,
-                        close_idx,
-                        allow_fences=False,
-                    )
-                    if inner_found is not None:
-                        return inner_found, False, resume_pos
-                    if unclosed:
-                        return None, True, resume_pos
-                    pos = max(close_idx + 3, resume_pos)
+            fence = _match_fence_open(text, hit, line_end_cache=line_end_cache)
+            if fence is not None:
+                fence_len, lang, body_start, is_multiline = fence
+                if min_unclosed_fence_len is not None and fence_len >= min_unclosed_fence_len:
+                    close_line: tuple[int, int] | None = None
+                elif is_multiline:
+                    close_line = _find_fence_close_line(text, body_start, fence_len)
+                    if close_line is None:
+                        min_unclosed_fence_len = (
+                            fence_len
+                            if min_unclosed_fence_len is None
+                            else min(min_unclosed_fence_len, fence_len)
+                        )
+                else:
+                    close_line = None
+
+                # 非 JSON 围栏整段跳过，不扫描其中的 `{`、`<think>` 或 `[1, 2]`
+                if lang and lang != "json":
+                    if is_multiline:
+                        pos = close_line[1] if close_line is not None else end
+                        continue
+                    inline_close = text.find("`" * fence_len, body_start, end)
+                    pos = (inline_close + fence_len) if inline_close != -1 else end
                     continue
-                pos = body_start
+
+                if close_line is not None:
+                    close_start, close_end = close_line
+                else:
+                    inline_close = text.find("`" * fence_len, body_start)
+                    if inline_close != -1:
+                        close_start, close_end = inline_close, inline_close + fence_len
+                    else:
+                        pos = body_start
+                        continue
+
+                direct = _try_parse_fence_dict(text, body_start, close_start)
+                if direct is not None:
+                    return direct, False, close_end
+                # 正文解析失败（如前缀说明或字符串内含 ``` 提前截断）：
+                # 复用括号配对表扫描围栏内首个合法 dict，未命中则跳过闭合围栏行避免错位配对
+                inner_found, unclosed, resume_pos = _scan_json_dict(
+                    text,
+                    body_start,
+                    close_start,
+                    allow_fences=False,
+                    brace_cache=cache,
+                )
+                if inner_found is not None:
+                    return inner_found, False, resume_pos
+                if unclosed:
+                    return None, True, resume_pos
+                pos = max(close_end, resume_pos)
                 continue
+
+            tick_end = hit + 1
+            while tick_end < end and text[tick_end] == "`":
+                tick_end += 1
             if collect_outside is not None:
-                collect_outside.append(ch)
-            pos = hit + 1
+                collect_outside.append(text[hit:tick_end])
+            pos = tick_end
             continue
 
         if ch == "{":
-            balanced = _find_balanced_json_object(text, hit)
-            if balanced is not None:
-                raw_obj, obj_end = balanced
+            if not cache:
+                cache.append(_build_brace_match_map(text, hit))
+            obj_end = cache[0].get(hit)
+            if obj_end is not None:
                 try:
-                    parsed = json.loads(raw_obj)
+                    parsed, decoded_end = _JSON_DECODER.raw_decode(text, hit)
                 except ValueError:
                     pass
                 else:
-                    if isinstance(parsed, dict):
+                    if decoded_end == obj_end and isinstance(parsed, dict):
                         return parsed, False, obj_end
             if collect_outside is not None:
                 collect_outside.append(ch)

@@ -922,3 +922,93 @@ def test_r11_probe_result_replay_stats_recursive_freeze() -> None:
     cyclic["self"] = cyclic
     with pytest.raises(ValueError, match="循环引用"):
         ProbeResult(proposal_id="p_cycle", passed_cases=1, total_cases=1, replay_stats=cyclic)
+
+
+# ---------------------------------------------------------------------------
+# R11 Round 2 回归测试（1 P1 + 3 P2）
+# ---------------------------------------------------------------------------
+
+
+def test_r11_round2_linear_brace_matching_no_quadratic() -> None:
+    """回归 P1-N1：未闭合 `{` 与未闭合引号均须在线性时间内完成，且保留 JSON 字符串字面量。"""
+    cases = (
+        "{ " * 20000,
+        '{"a": "' * 10000,
+        "```json\n" + "{ " * 5000,
+    )
+    for payload in cases:
+        t0 = time.perf_counter()
+        with pytest.raises(ValueError):
+            extract_json_object(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 200.0, f"未闭合输入耗时过长 ({elapsed_ms:.2f} ms)"
+
+    # 孤立未闭合引号须迅速失败且不重复扫文末
+    t_unclosed = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object('bad { "x": "')
+    assert (time.perf_counter() - t_unclosed) * 1000.0 < 5.0
+
+    # 大量未闭合 `{` 后接合法对象仍须准确提取，且普通散文孤立 `"` 不吞掉后续 JSON
+    assert extract_json_object("{ " * 10000 + '{"real": 1}') == {"real": 1}
+    assert extract_json_object('He said "hello {"real": 2}') == {"real": 2}
+    # 前缀损坏 `{` + 已闭合 `<think>` 内含未闭合引号 + 后置合法对象
+    assert extract_json_object('bad { <think>draft {"x": "unclosed</think>\n{"real": 3}') == {"real": 3}
+    # 前缀损坏 `{` 后遇未闭合 `<think>` 仍不得泄漏
+    with pytest.raises(ValueError):
+        extract_json_object('bad { <think>{"leak": 1}')
+    # 字符串内含 ``` 与 <think> 在 Path 2 下仍完整保留
+    assert extract_json_object('说明：\n{"a": "```", "b": "<think>1", "c": "2</think>"}') == {
+        "a": "```",
+        "b": "<think>1",
+        "c": "2</think>",
+    }
+
+
+def test_r11_round2_fence_skip_and_length_matching() -> None:
+    """回归 P2-N1：跳过非 JSON 代码围栏、按反引号长度配对并防闭围栏错位。"""
+    assert extract_json_object('```python\nx = {"fake": 1}\n```\n```json\n{"real": 2}\n```') == {"real": 2}
+    assert extract_json_object('```python\ns = "<think>"\n```\n```json\n{"real": 1}\n```') == {"real": 1}
+    with pytest.raises(ValueError, match="list"):
+        extract_json_object("```python\nx = 1\n```\n```json\n[1, 2]\n```")
+    # 无语言标记纯 JSON 围栏与 4 反引号嵌套 3 反引号围栏
+    assert extract_json_object('```\n{"ok": 1}\n```') == {"ok": 1}
+    four_tick = '````json\n{"a": "```\\nnot closing\\n```"}\n````\n```json\n[1, 2]\n```'
+    assert extract_json_object(four_tick) == {"a": "```\nnot closing\n```"}
+    # 非法 JSON 围栏跳过至闭围栏后仍可识别下一个 JSON 围栏（不发生闭围栏错位配对）
+    assert extract_json_object('```json\nnot json\n```\n```json\n{"ok": 3}\n```') == {"ok": 3}
+    # 前置非 JSON 围栏含未闭合引号不污染后续 JSON 提取
+    assert extract_json_object('```python\nd = {"a": "unclosed\n```\n{"real": 4}') == {"real": 4}
+    assert extract_json_object('bad { ```python\nd = {"a": "unclosed\n```\n{"real": 5}') == {"real": 5}
+    # 单行 JSON 围栏含 ``` 字面量后接数组围栏仍返回首个 dict
+    assert extract_json_object('```json\n说明\n{"a": "```"}```\n```json\n[1, 2]\n```') == {"a": "```"}
+    # 大量反引号与未闭合 json 围栏须线性结束
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object("```json\n" + "``` " * 5000)
+    assert (time.perf_counter() - t0) * 1000.0 < 200.0
+
+
+def test_r11_round2_hit_rate_huge_int_no_overflow() -> None:
+    """回归 P2-N2：`hit_rate=10**400` 等超大整数须安全丢弃而不抛 `OverflowError`。"""
+    for huge in (10**400, -(10**400), 2, -1):
+        assert "hit_rate" not in sanitize_replay_stats({"hit_rate": huge})
+    assert sanitize_replay_stats({"hit_rate": 0})["hit_rate"] == 0.0
+    assert sanitize_replay_stats({"hit_rate": 1})["hit_rate"] == 1.0
+    assert sanitize_replay_stats({"hit_rate": 0.25})["hit_rate"] == 0.25
+
+
+def test_r11_round2_think_tag_quoted_gt() -> None:
+    """回归 P2-N3：`<think>` 属性引号内含 `>` 及 `</think>` 时不提前截断标签。"""
+    sample = '<think data-x="a>b</think>">d</think>ok'
+    assert strip_think_blocks(sample) == "ok"
+    assert strip_think_blocks("<think data-x='a>b</think>'>d</think>ok") == "ok"
+    assert extract_json_object('<think data-x="a>b</think>">draft</think>\n{"real": 1}') == {"real": 1}
+    assert extract_json_object('<think data-x="a>b</think>">draft</think>{"real": 2}') == {"real": 2}
+    # 未闭合属性引号直接线性收敛至文末，不回溯也不泄漏
+    assert strip_think_blocks('prefix<think data-x="unclosed > draft</think>tail') == "prefix"
+    assert strip_think_blocks('prefix<think data-x="unclosed > draft</think>tail', drop_unclosed=False) == (
+        'prefix<think data-x="unclosed > draft</think>tail'
+    )
+    with pytest.raises(ValueError):
+        extract_json_object('<think data-x="unclosed {"leak": 1}')
