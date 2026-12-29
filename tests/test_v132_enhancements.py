@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tarfile
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
@@ -329,7 +330,7 @@ def test_sanitize_replay_stats_strict_whitelist() -> None:
         "hit_rate": 0.75,
         "offline_only": True,
         "on_miss": "fail_closed",
-        "fixture_sha256": "a" * 200,
+        "fixture_sha256": "A" * 64,
         "missed_tools": [f"tool_{i}" for i in range(60)] + [123],
         "unique_tools": ["read_kpi", "secret_verdict_marker"],
         # 以下敏感键须全部丢弃
@@ -346,7 +347,7 @@ def test_sanitize_replay_stats_strict_whitelist() -> None:
     assert cleaned["hit_rate"] == 0.75
     assert cleaned["offline_only"] is True
     assert cleaned["on_miss"] == "fail_closed"
-    assert len(cleaned["fixture_sha256"]) == 128
+    assert cleaned["fixture_sha256"] == "a" * 64
     assert len(cleaned["missed_tools"]) == 50
     assert "recorded_calls" not in cleaned
     assert "skipped_calls" not in cleaned
@@ -564,7 +565,7 @@ async def test_engine_attaches_replay_stats_and_archives_safely(tmp_path: Path) 
     assert isinstance(winner_outcome.probe.replay_stats, MappingProxyType)
     assert winner_outcome.probe.replay_stats["hits"] == 1
     assert winner_outcome.probe.replay_stats["misses"] == 1
-    assert winner_outcome.probe.replay_stats["missed_tools"] == ["read_kpi"]
+    assert winner_outcome.probe.replay_stats["missed_tools"] == ("read_kpi",)
     assert winner_outcome.probe.replay_stats["fixture_entries"] == 1
 
     with tarfile.open(result.archive_result.archive_path, "r:gz") as tf:
@@ -677,3 +678,247 @@ async def test_network_privacy_trace_keys_export_and_rest_blocking() -> None:
         matched_markers = {f.marker for f in exc_info.value.findings}
         assert "forbidden_key:x-forwarded-for" in matched_markers
         assert "forbidden_key:clientIp" in matched_markers
+
+
+# ---------------------------------------------------------------------------
+# R11 Round 1 回归测试（3 P1 + 5 P2）
+# ---------------------------------------------------------------------------
+
+
+def test_r11_think_extraction_adversarial_and_redos() -> None:
+    """回归 P1-1 / P1-2 / P2-1 / P2-2：字符串内 `<think>` / ```` ``` ````、自闭合/相似标签与 ReDoS 防护。"""
+    # P1-1: JSON 字符串内 <think> / </think> 不被吞字段
+    assert extract_json_object('<think>d</think>\n{"a": "<think>1", "b": "2</think>"}') == {
+        "a": "<think>1",
+        "b": "2</think>",
+    }
+    assert extract_json_object('说明\n{"rule": "禁止 <think>x</think> 块", "real": true}') == {
+        "rule": "禁止 <think>x</think> 块",
+        "real": True,
+    }
+    # P2-2: 围栏内 JSON 字符串含 ``` 与 <think> 不被提前截断，且不误扫后续列表围栏
+    assert extract_json_object('```json\n{"a": "```", "b": "<think>1", "c": "2</think>"}\n```') == {
+        "a": "```",
+        "b": "<think>1",
+        "c": "2</think>",
+    }
+    assert extract_json_object('```json\n{"a": "```"}\n```\n```json\n[1, 2]\n```') == {"a": "```"}
+    assert extract_json_object('```json\n说明：\n{"a": "```"}\n```') == {"a": "```"}
+    # 围栏内草稿 <think> 含 ``` 跨越伪闭合点，不得泄漏草稿
+    assert extract_json_object('```json\n<think>draft ``` {"draft": 1}</think>\n{"real": 3}\n```') == {"real": 3}
+    with pytest.raises(ValueError, match="未能从模型输出中提取合法 JSON 对象"):
+        extract_json_object('```json\n<think>unclosed {"leak": 1}\n```')
+    # 未闭合围栏与前置草稿
+    assert extract_json_object('<think>{"draft": 1}</think>\n{"real": 2}') == {"real": 2}
+    with pytest.raises(ValueError):
+        extract_json_object('<think>unclosed {"leak": 1}')
+    with pytest.raises(ValueError, match="未能从模型输出中提取合法 JSON 对象"):
+        extract_json_object("<think>unclosed [1, 2]")
+    assert extract_json_object('{"a": 1}\n<think>unclosed {"b": 2}') == {"a": 1}
+    with pytest.raises(ValueError, match="dict"):
+        extract_json_object("[1, 2]")
+    with pytest.raises(ValueError, match="dict"):
+        extract_json_object("说明\n```json\n[1, 2]\n```")
+    # 闭合围栏后紧跟合法围栏
+    assert extract_json_object('```\nnot json\n```\n```json\n{"ok": 2}\n```') == {"ok": 2}
+    # P2-1: 自闭合 <think/> 与 <think-box> 不误匹配
+    assert extract_json_object('<think/>{"ok": 1}') == {"ok": 1}
+    assert strip_think_blocks('<think/>{"ok": 1}') == '{"ok": 1}'
+    assert strip_think_blocks('<think />{"ok": 1}') == '{"ok": 1}'
+    assert strip_think_blocks("<think>x<think/>y</think>z") == "z"
+    assert extract_json_object('<think-box>keep me</think-box>{"ok": 1}') == {"ok": 1}
+    assert strip_think_blocks('<think-box>keep me</think-box>{"ok": 1}') == '<think-box>keep me</think-box>{"ok": 1}'
+    # 游离 </think> 与未闭合 <think 标签尾部
+    assert extract_json_object('</think>{"ok": 4}') == {"ok": 4}
+    assert strip_think_blocks("prefix<think unclosed", drop_unclosed=False) == "prefix<think unclosed"
+    assert strip_think_blocks("prefix<think unclosed", drop_unclosed=True) == "prefix"
+
+    # P1-2: 无回溯线性扫描性能（< 50 ms）
+    redos_payload = "<think " * 15000
+    t0 = time.perf_counter()
+    assert strip_think_blocks(redos_payload) == ""
+    strip_elapsed = time.perf_counter() - t0
+    assert strip_elapsed < 0.05, f"strip_think_blocks ReDoS 超时: {strip_elapsed:.4f}s"
+
+    t1 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(redos_payload)
+    extract_elapsed = time.perf_counter() - t1
+    assert extract_elapsed < 0.05, f"extract_json_object ReDoS 超时: {extract_elapsed:.4f}s"
+
+
+@pytest.mark.asyncio
+async def test_r11_legacy_target_without_replay_param_no_fake_stats(tmp_path: Path) -> None:
+    """回归 P1-3：老宿主 `run_probe` 不接收 `replay_interceptor` 时严禁回填全 0 伪统计。"""
+    base_target = _ReplayTarget()
+
+    class _LegacyTarget:
+        runtime_key = base_target.runtime_key
+        app_version = base_target.app_version
+        app_base_commit = base_target.app_base_commit
+        tool_registry = base_target.tool_registry
+        mode_spec = base_target.mode_spec
+        surface_spec = base_target.surface_spec
+        base_bundle = base_target.base_bundle
+
+        def list_tool_contracts(self) -> tuple[ToolContractSummary, ...]:
+            return base_target.list_tool_contracts()
+
+        def export_surface_files(self, bundle: HarnessBundle) -> Mapping[str, str]:
+            return base_target.export_surface_files(bundle)
+
+        async def run_probe(
+            self,
+            bundle: HarnessBundle,
+            cases: Sequence[TraceCase],
+            *,
+            proposal_id: str,
+            shadow_interceptor: ShadowWriteInterceptor,
+        ) -> ProbeResult:
+            _ = (bundle, cases, shadow_interceptor)
+            return ProbeResult(proposal_id=proposal_id, passed_cases=1, total_cases=1)
+
+        async def evaluate_three_sets(
+            self,
+            bundle: HarnessBundle,
+            *,
+            diag_cases: Sequence[TraceCase],
+        ) -> ThreeSetEvaluation:
+            return await base_target.evaluate_three_sets(bundle, diag_cases=diag_cases)
+
+    workspace = EpochGitWorkspace(tmp_path / "ws_legacy", runtime_key=base_target.runtime_key)
+    library = ExperienceLibrary(workspace.persistent_dir / "library", base_target.runtime_key)
+    fixture = ToolReplayFixture(
+        entries=(
+            ToolReplayEntry(
+                tool_name="read_kpi",
+                args_digest=ToolReplayFixture.canonical_args_digest("read_kpi", {"metric": "gmv"}),
+                result_text="cached-gmv",
+                ok=True,
+            ),
+        )
+    )
+    engine = EvolveEngine(
+        _LegacyTarget(),
+        workspace,
+        library,
+        _SingleWinnerGenerator(),
+        config=EvolveConfig(
+            gate_config=ThreeSetGateConfig(diag_min_delta=0.1, diag_require_improvement=True, min_holdout_samples=10),
+            replay_fixture=fixture,
+            replay_on_miss="fail_closed",
+        ),
+    )
+    result = await engine.run_round(
+        (TraceCase(case_id="c1", runtime_key=base_target.runtime_key, user_message="gmv"),),
+        checkpoint_id="ckpt_legacy_no_replay",
+    )
+    assert result.decision == "PROMOTE_CANDIDATE"
+    outcome = result.outcomes[0]
+    assert outcome.probe is not None
+    assert outcome.probe.replay_stats is None
+    assert "replay_stats" not in summarize_proposal_outcome(outcome)
+    assert result.archive_result is not None
+    with tarfile.open(result.archive_result.archive_path, "r:gz") as tf:
+        eval_report = json.loads(tf.extractfile("eval_report.json").read().decode("utf-8"))  # type: ignore[union-attr]
+        evidence_md = tf.extractfile("EVIDENCE.md").read().decode("utf-8")  # type: ignore[union-attr]
+    assert "replay_stats" not in eval_report
+    assert "replay_stats" not in eval_report["outcomes"][0]
+    assert "## 离线录播回放统计" not in evidence_md
+
+
+def test_r11_sanitize_replay_stats_and_markdown_hardening() -> None:
+    """回归 P2-3 / P2-4：数值/枚举/SHA256 校验、先过滤再限 50 条、占位符截断回退与 Markdown 防注入。"""
+    # hit_rate 严格限定 [0.0, 1.0]
+    for bad_rate in (-0.01, 1.01, float("nan"), float("inf"), True):
+        assert "hit_rate" not in sanitize_replay_stats({"hit_rate": bad_rate})
+    assert sanitize_replay_stats({"hit_rate": 0})["hit_rate"] == 0.0
+    assert sanitize_replay_stats({"hit_rate": 1})["hit_rate"] == 1.0
+
+    # on_miss 枚举白名单
+    for valid_policy in ("fail_closed", "shadow_stub", "passthrough"):
+        assert sanitize_replay_stats({"on_miss": valid_policy})["on_miss"] == valid_policy
+    for bad_policy in ("other", " fail_closed", "", "FAIL_CLOSED"):
+        assert "on_miss" not in sanitize_replay_stats({"on_miss": bad_policy})
+
+    # fixture_sha256 严格 64 位 hex 并转小写
+    assert sanitize_replay_stats({"fixture_sha256": "ABCDEF01" * 8})["fixture_sha256"] == "abcdef01" * 8
+    for bad_sha in ("a" * 200, "a" * 63, "g" * 64, "a" * 65):
+        assert "fixture_sha256" not in sanitize_replay_stats({"fixture_sha256": bad_sha})
+
+    # 前 50 项混入 None/int/空白串，仍须收集满 50 条合法项且兼容 tuple 输入
+    mixed_tools: tuple[Any, ...] = (None, 123, "   ", "") + tuple(f"ok_{i}" for i in range(55))
+    cleaned_list = sanitize_replay_stats({"missed_tools": mixed_tools})["missed_tools"]
+    assert cleaned_list == [f"ok_{i}" for i in range(50)]
+
+    # 截断不得劈断 [verdict_term] 占位符（覆盖 idx=114..127 全部偏移）
+    placeholder = "[verdict_term]"
+    for prefix_len in range(114, 128):
+        raw_tool = ("x" * prefix_len) + "SECRET_MARK" + "_tail"
+        out = sanitize_replay_stats({"unique_tools": [raw_tool]}, markers=("SECRET_MARK",))["unique_tools"][0]
+        assert len(out) <= 128
+        if prefix_len == 114:
+            assert out.endswith(placeholder)
+        else:
+            assert out == "x" * prefix_len
+            for k in range(1, len(placeholder)):
+                assert not out.endswith(placeholder[:k])
+
+    # Markdown 渲染防换行标题注入与反引号逃逸
+    injected_probe = ProbeResult(
+        proposal_id="p_inj",
+        passed_cases=1,
+        total_cases=1,
+        replay_stats={"hits": 1, "missed_tools": ["safe\r\n# INJECTED`code"]},
+    )
+    md_lines = format_replay_stats_markdown(
+        (ProposalOutcome(proposal_id="p_inj", dimension="INV", status="accepted", probe=injected_probe),)
+    )
+    md_text = "\n".join(md_lines)
+    assert "\n# INJECTED" not in md_text
+    assert "\r" not in md_text
+    assert "safe  # INJECTED'code" in md_text
+
+
+def test_r11_probe_result_replay_stats_recursive_freeze() -> None:
+    """回归 P2-5：`ProbeResult.replay_stats` 递归冻结嵌套字典与列表，并防护超深与循环引用。"""
+    shared_leaf = ["tool_a"]
+    raw: dict[str, Any] = {
+        "hits": 1,
+        "missed_tools": ["read_kpi"],
+        "nested": {"inner": [1, {"deep": "v"}], "shared_a": shared_leaf, "shared_b": shared_leaf},
+    }
+    probe = ProbeResult(proposal_id="p_freeze", passed_cases=1, total_cases=1, replay_stats=raw)
+    assert probe.replay_stats is not None
+    assert isinstance(probe.replay_stats, MappingProxyType)
+    assert isinstance(probe.replay_stats["missed_tools"], tuple)
+    assert isinstance(probe.replay_stats["nested"], MappingProxyType)
+    assert isinstance(probe.replay_stats["nested"]["inner"], tuple)
+    assert isinstance(probe.replay_stats["nested"]["inner"][1], MappingProxyType)
+    assert probe.replay_stats["nested"]["shared_a"] == ("tool_a",)
+    assert probe.replay_stats["nested"]["shared_b"] == ("tool_a",)
+
+    # 外部原地修改不影响已冻结对象
+    raw["missed_tools"].append("evil")
+    raw["nested"]["inner"][1]["deep"] = "mutated"
+    shared_leaf.append("mutated")
+    assert probe.replay_stats["missed_tools"] == ("read_kpi",)
+    assert probe.replay_stats["nested"]["inner"][1]["deep"] == "v"
+    assert probe.replay_stats["nested"]["shared_a"] == ("tool_a",)
+
+    # 直接写入嵌套代理抛 TypeError
+    with pytest.raises(TypeError):
+        probe.replay_stats["nested"]["inner"][1]["deep"] = "boom"  # type: ignore[index]
+
+    # 超过最大深度 16 抛 ValueError
+    deep_obj: dict[str, Any] = {"leaf": 1}
+    for _ in range(17):
+        deep_obj = {"wrap": deep_obj}
+    with pytest.raises(ValueError, match="嵌套深度"):
+        ProbeResult(proposal_id="p_deep", passed_cases=1, total_cases=1, replay_stats=deep_obj)
+
+    # 循环引用抛 ValueError
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ValueError, match="循环引用"):
+        ProbeResult(proposal_id="p_cycle", passed_cases=1, total_cases=1, replay_stats=cyclic)

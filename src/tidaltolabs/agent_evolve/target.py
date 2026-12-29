@@ -166,6 +166,30 @@ class TraceCase:
         )
 
 
+_MAX_REPLAY_STATS_DEPTH = 16
+
+
+def _freeze_replay_stats_value(value: Any, *, depth: int = 0, seen: set[int] | None = None) -> Any:
+    """递归冻结 `ProbeResult.replay_stats` 中的映射与序列，防止外部原地变异。"""
+    if isinstance(value, (Mapping, list, tuple)):
+        if depth >= _MAX_REPLAY_STATS_DEPTH:
+            raise ValueError(f"ProbeResult.replay_stats 嵌套深度超过上限 {_MAX_REPLAY_STATS_DEPTH}")
+        active = seen if seen is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise ValueError("ProbeResult.replay_stats 包含循环引用")
+        active.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                return MappingProxyType(
+                    {k: _freeze_replay_stats_value(v, depth=depth + 1, seen=active) for k, v in value.items()}
+                )
+            return tuple(_freeze_replay_stats_value(item, depth=depth + 1, seen=active) for item in value)
+        finally:
+            active.discard(obj_id)
+    return value
+
+
 @dataclass(frozen=True, kw_only=True)
 class ProbeResult:
     """本地 Probe 影子试跑结果（记录用量、影子拦截记录与观测摘要）。"""
@@ -188,8 +212,8 @@ class ProbeResult:
                 raise TypeError(
                     f"ProbeResult.replay_stats 必须为 Mapping 或 None，实际为 {type(self.replay_stats).__name__}"
                 )
-            # 浅冻结回放统计映射，防止调用方原地篡改
-            object.__setattr__(self, "replay_stats", MappingProxyType(dict(self.replay_stats)))
+            # 递归冻结回放统计映射与嵌套容器，防止外部原地篡改
+            object.__setattr__(self, "replay_stats", _freeze_replay_stats_value(self.replay_stats))
 
     @property
     def pass_rate(self) -> float:

@@ -412,15 +412,16 @@ class EvolveEngine:
             "proposal_id": proposal.proposal_id,
             "shadow_interceptor": interceptor,
         }
-        if replay_interceptor is not None and _accepts_keyword_arg(self.target.run_probe, "replay_interceptor"):
-            probe_kwargs["replay_interceptor"] = replay_interceptor
-        probe = await self.target.run_probe(
-            proposal.bundle,
-            cases,
-            **probe_kwargs,
+        replay_passed = replay_interceptor is not None and _accepts_keyword_arg(
+            self.target.run_probe, "replay_interceptor"
         )
-        fixture_entries = len(self.config.replay_fixture.entries) if self.config.replay_fixture is not None else None
-        probe = attach_replay_stats_if_missing(probe, replay_interceptor, fixture_entries=fixture_entries)
+        if replay_passed:
+            probe_kwargs["replay_interceptor"] = replay_interceptor
+        probe = await self.target.run_probe(proposal.bundle, cases, **probe_kwargs)
+        if replay_passed:
+            fixture = self.config.replay_fixture
+            fixture_entries = len(fixture.entries) if fixture is not None else None
+            probe = attach_replay_stats_if_missing(probe, replay_interceptor, fixture_entries=fixture_entries)
         budget.record(probe.usage, cost_usd=probe.cost_usd, calls=1)
         shadow_records = interceptor.records or probe.shadow_records
 

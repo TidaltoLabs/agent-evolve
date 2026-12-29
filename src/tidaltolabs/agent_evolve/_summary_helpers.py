@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -31,8 +32,25 @@ _REPLAY_FLOAT_KEYS: frozenset[str] = frozenset({"hit_rate"})
 _REPLAY_BOOL_KEYS: frozenset[str] = frozenset({"offline_only"})
 _REPLAY_STR_KEYS: frozenset[str] = frozenset({"on_miss", "fixture_sha256"})
 _REPLAY_STR_LIST_KEYS: frozenset[str] = frozenset({"missed_tools", "unique_tools"})
+_VALID_REPLAY_ON_MISS: frozenset[str] = frozenset({"fail_closed", "shadow_stub", "passthrough"})
+_REPLAY_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERDICT_PLACEHOLDER = "[verdict_term]"
 _REPLAY_MAX_STR_LEN = 128
 _REPLAY_MAX_LIST_ITEMS = 50
+
+
+def _sanitize_replay_str(raw: str, *, markers: Sequence[str]) -> str:
+    """清洗回放统计字符串并安全截断，避免劈断 `[verdict_term]` 占位符。"""
+    sanitized = sanitize_verdict_markers(raw, markers=markers)
+    if len(sanitized) <= _REPLAY_MAX_STR_LEN:
+        return sanitized
+    cut = _REPLAY_MAX_STR_LEN
+    marker_len = len(_VERDICT_PLACEHOLDER)
+    search_start = max(0, cut - marker_len + 1)
+    idx = sanitized.find(_VERDICT_PLACEHOLDER, search_start, cut + marker_len - 1)
+    if idx != -1 and idx < cut < idx + marker_len:
+        cut = idx
+    return sanitized[:cut]
 
 
 def attach_replay_stats_if_missing(
@@ -66,24 +84,34 @@ def sanitize_replay_stats(
             if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 cleaned[raw_key] = val
         elif raw_key in _REPLAY_FLOAT_KEYS:
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 1.0
+            ):
                 cleaned[raw_key] = float(val)
         elif raw_key in _REPLAY_BOOL_KEYS:
             if isinstance(val, bool):
                 cleaned[raw_key] = val
         elif raw_key in _REPLAY_STR_KEYS:
             if isinstance(val, str):
-                safe_str = sanitize_verdict_markers(val, markers=markers)[:_REPLAY_MAX_STR_LEN]
-                if safe_str:
-                    cleaned[raw_key] = safe_str
+                if raw_key == "on_miss":
+                    if val in _VALID_REPLAY_ON_MISS:
+                        cleaned[raw_key] = val
+                elif _REPLAY_SHA256_RE.fullmatch(val):
+                    cleaned[raw_key] = val.lower()
         elif raw_key in _REPLAY_STR_LIST_KEYS:
             if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
                 safe_items: list[str] = []
-                for item in val[:_REPLAY_MAX_LIST_ITEMS]:
-                    if isinstance(item, str):
-                        safe_item = sanitize_verdict_markers(item, markers=markers)[:_REPLAY_MAX_STR_LEN]
-                        if safe_item:
-                            safe_items.append(safe_item)
+                for item in val:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    safe_item = _sanitize_replay_str(item, markers=markers)
+                    if safe_item:
+                        safe_items.append(safe_item)
+                        if len(safe_items) >= _REPLAY_MAX_LIST_ITEMS:
+                            break
                 cleaned[raw_key] = safe_items
     return cleaned
 
@@ -263,7 +291,9 @@ def format_failure_breakdown_markdown(
     所有动态文本均经 `agent_eval.sanitize_verdict_markers` 清洗，避免触发 `archiver.pack` 泄密拦截。
     """
     def _clean(raw: str) -> str:
-        return sanitize_verdict_markers(raw, markers=markers)
+        cleaned = sanitize_verdict_markers(raw, markers=markers)
+        # 替换换行与反引号，防止 Markdown 标题注入或破坏行内代码格式
+        return cleaned.replace("\r", " ").replace("\n", " ").replace("`", "'")
 
     body_lines: list[str] = []
     for eval_set in (evaluation.diag, evaluation.regression, evaluation.holdout):
@@ -305,7 +335,9 @@ def format_replay_stats_markdown(
     """将各提案经白名单清洗后的离线录播回放统计渲染为 Markdown 小节。"""
 
     def _clean(raw: str) -> str:
-        return sanitize_verdict_markers(raw, markers=markers)
+        cleaned = sanitize_verdict_markers(raw, markers=markers)
+        # 替换换行与反引号，防止 Markdown 标题注入或破坏行内代码格式
+        return cleaned.replace("\r", " ").replace("\n", " ").replace("`", "'")
 
     entries: list[tuple[ProposalOutcome, dict[str, Any]]] = []
     for outcome in outcomes:
@@ -355,7 +387,9 @@ def build_archive_payloads(
     assert outcome.gate_verdict is not None
 
     def _clean(raw: str) -> str:
-        return sanitize_verdict_markers(raw, markers=markers)
+        cleaned = sanitize_verdict_markers(raw, markers=markers)
+        # 替换换行与反引号，防止 Markdown 标题注入或破坏行内代码格式
+        return cleaned.replace("\r", " ").replace("\n", " ").replace("`", "'")
 
     eval_report: dict[str, Any] = {
         "decision": "PROMOTE_CANDIDATE",
