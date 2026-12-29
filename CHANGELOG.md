@@ -2,7 +2,7 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
-## [1.3.0rc1] - 2026-12-29
+## [1.3.0-rc.1] - 2026-12-29
 
 ### 新增
 
