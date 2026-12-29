@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ _FENCE_OPEN_RE = re.compile(r"(?P<ticks>`{3,})[ \t]*(?P<lang>[A-Za-z0-9_+-]*)[ \
 _FENCE_CLOSE_LINE_RE = re.compile(r"(?m)^[ \t]*(?P<ticks>`{3,})[ \t]*(?:\r?\n|$)")
 _SCAN_TRIGGER_RE = re.compile(r"[<`{]")
 _JSON_DECODER = json.JSONDecoder()
+_JSON_RECURSION_ERROR_MSG = "JSON 嵌套层级过深，无法解析"
 
 
 def _find_tag_close_gt(text: str, start: int) -> int:
@@ -208,6 +210,12 @@ def _match_fence_open(
             line_end_cache[0] = nl if nl != -1 else length
             line_end_cache[1] = nl
     if nl != -1:
+        # CommonMark 禁止反引号围栏的 info string 含反引号；
+        # 非 JSON 且同行存在同长度闭合反引号时按行内代码段跳过，否则不视为开围栏
+        if "`" in text[after_ws:nl]:
+            if lang != "json" and text.find("`" * fence_len, after_ws, nl) != -1:
+                return (fence_len, lang, after_ws, False)
+            return None
         # 仅在确实为多行头（非 JSON 或 json 带 info string）时作为开围栏
         return (fence_len, lang, nl + 1, True)
     if lang != "json" and text.find("`" * fence_len, after_ws) != -1:
@@ -320,9 +328,11 @@ def _build_brace_match_map(text: str, start: int = 0) -> dict[int, int]:
 
 
 def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
-    """尝试将整段文本解析为 JSON；非 JSON 返回 `None`，合法非 `dict` 立即抛 `ValueError`。"""
+    """尝试将整段文本解析为 JSON；非 JSON 返回 `None`，超深嵌套或合法非 `dict` 立即抛 `ValueError`。"""
     try:
         parsed = json.loads(text)
+    except RecursionError as exc:
+        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
     except ValueError:
         return None
     if isinstance(parsed, dict):
@@ -331,12 +341,14 @@ def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
 
 
 def _try_parse_fence_dict(text: str, body_start: int, close_idx: int) -> dict[str, Any] | None:
-    """尝试直接解析闭合代码围栏正文；合法非 `dict` 抛 `ValueError`，语法错误返回 `None`。"""
+    """尝试直接解析闭合代码围栏正文；超深嵌套或合法非 `dict` 抛 `ValueError`，语法错误返回 `None`。"""
     body = text[body_start:close_idx].strip()
     if not body:
         return None
     try:
         parsed = json.loads(body)
+    except RecursionError as exc:
+        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
     except ValueError:
         return None
     if isinstance(parsed, dict):
@@ -352,10 +364,12 @@ def _scan_json_dict(
     allow_fences: bool = True,
     collect_outside: list[str] | None = None,
     brace_cache: list[dict[int, int]] | None = None,
+    poison_positions: list[int] | None = None,
 ) -> tuple[dict[str, Any] | None, bool, int]:
     """线性扫描感知 `<think>`、代码围栏与 JSON 字符串；返回 `(首个合法 dict, 是否遇未闭合 <think>, 恢复偏移)`。"""
     end = len(text) if limit is None else limit
     cache = brace_cache if brace_cache is not None else []
+    poisons = poison_positions if poison_positions is not None else []
     min_unclosed_fence_len: int | None = None
     line_end_cache = [-1, -1]
     pos = start
@@ -440,6 +454,7 @@ def _scan_json_dict(
                     close_start,
                     allow_fences=False,
                     brace_cache=cache,
+                    poison_positions=poisons,
                 )
                 if inner_found is not None:
                     return inner_found, False, resume_pos
@@ -461,13 +476,23 @@ def _scan_json_dict(
                 cache.append(_build_brace_match_map(text, hit))
             obj_end = cache[0].get(hit)
             if obj_end is not None:
-                try:
-                    parsed, decoded_end = _JSON_DECODER.raw_decode(text, hit)
-                except ValueError:
-                    pass
-                else:
-                    if decoded_end == obj_end and isinstance(parsed, dict):
-                        return parsed, False, obj_end
+                p_idx = bisect_right(poisons, hit)
+                has_poison = p_idx < len(poisons) and poisons[p_idx] < obj_end
+                if not has_poison:
+                    try:
+                        parsed, decoded_end = _JSON_DECODER.raw_decode(text, hit)
+                    except RecursionError as exc:
+                        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
+                    except json.JSONDecodeError as exc:
+                        if hit < exc.pos < obj_end:
+                            ins_idx = bisect_right(poisons, exc.pos)
+                            if ins_idx == 0 or poisons[ins_idx - 1] != exc.pos:
+                                poisons.insert(ins_idx, exc.pos)
+                    except ValueError:
+                        pass
+                    else:
+                        if decoded_end == obj_end and isinstance(parsed, dict):
+                            return parsed, False, obj_end
             if collect_outside is not None:
                 collect_outside.append(ch)
             pos = hit + 1

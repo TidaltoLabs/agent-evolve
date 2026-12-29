@@ -1012,3 +1012,67 @@ def test_r11_round2_think_tag_quoted_gt() -> None:
     )
     with pytest.raises(ValueError):
         extract_json_object('<think data-x="unclosed {"leak": 1}')
+
+
+# ---------------------------------------------------------------------------
+# R11 Round 3 回归测试（1 残留 P1 + 2 P2）
+# ---------------------------------------------------------------------------
+
+
+def test_r11_round3_poison_positions_linear_nested_invalid() -> None:
+    """回归残留 P1：嵌套非法 JSON 须跳过已毒化区间，保持线性耗时且不误杀合法内层对象。"""
+    # 合法内层对象与后置对象不得被外层失败位置误杀
+    assert extract_json_object('{"outer": {"inner": 1}, bad}') == {"inner": 1}
+    assert extract_json_object('{"bad": x, "good": {"ok": 1}}') == {"ok": 1}
+    assert extract_json_object('{"a": {"b": {"c": 1}, bad}}') == {"c": 1}
+    assert extract_json_object('{"a": 1, {"b": 2}}') == {"b": 2}
+
+    def _measure_ms(n: int) -> float:
+        payload = '{"x": ' * n + "bad" + "}" * n
+        # 预热一次降低首次分配/调频抖动
+        with pytest.raises(ValueError):
+            extract_json_object(payload)
+        samples: list[float] = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            with pytest.raises(ValueError):
+                extract_json_object(payload)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        return min(samples)
+
+    t_4000 = _measure_ms(4000)
+    t_8000 = _measure_ms(8000)
+    assert t_8000 < 50.0, f"n=8000 嵌套非法 JSON 耗时过长 ({t_8000:.2f} ms)"
+    assert t_8000 <= max(t_4000 * 2.5, 5.0), f"疑似超线性缩放: 4000={t_4000:.2f}ms, 8000={t_8000:.2f}ms"
+
+    # 围栏内嵌套非法对象同样须保持线性时间
+    fenced_bad = '```json\n' + '{"x": ' * 8000 + "bad" + "}" * 8000 + "\n```"
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(fenced_bad)
+    assert (time.perf_counter() - t0) * 1000.0 < 50.0
+
+
+def test_r11_round3_recursion_error_converted_to_value_error() -> None:
+    """回归 P2-R3-1：全部 `json.loads` / `raw_decode` 调用点均须将 `RecursionError` 转为受控 `ValueError`。"""
+    deep_cases = (
+        "[ " * 20000,
+        '{"a": ' * 10000 + "1" + "}" * 10000,
+        '{"x": ' * 12000 + "bad" + "}" * 12000,
+        '```json\n' + '{"a": ' * 12000 + "1" + "}" * 12000 + "\n```",
+        '```json\n' + "[ " * 12000 + "1" + "]" * 12000 + "\n```",
+        '前缀 ' + '{"x": ' * 12000 + "bad" + "}" * 12000,
+    )
+    for payload in deep_cases:
+        with pytest.raises(ValueError, match="嵌套层级过深"):
+            extract_json_object(payload)
+
+
+def test_r11_round3_fence_info_string_backtick() -> None:
+    """回归 P2-R3-2：info string 含反引号不视为多行开围栏；非 JSON 同行闭合按行内代码段跳过。"""
+    assert extract_json_object('```python x = {"fake": 1} ```\n```json\n{"real": 9}\n```') == {"real": 9}
+    assert extract_json_object('```python x = `foo`\n```json\n{"real": 9}\n```') == {"real": 9}
+    assert extract_json_object('```json info `x`\n{"real": 9}\n```') == {"real": 9}
+    assert extract_json_object('```python x = {"fake": 1} ```\n{"real": 10}') == {"real": 10}
+    with pytest.raises(ValueError, match="list"):
+        extract_json_object('```python x = {"fake": 1} ```\n```json\n[1, 2]\n```')
