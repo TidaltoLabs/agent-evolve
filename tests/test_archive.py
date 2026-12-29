@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -105,3 +106,110 @@ def test_archive_rejects_executable_surface_and_tampered_checksum(tmp_path: Path
             dst_tf.addfile(member, io.BytesIO(data) if member.isfile() else None)
     with pytest.raises(CheckpointArchiveError, match="SHA-256"):
         archiver.verify(tampered_tar)
+
+
+def test_archive_blocks_pax_bomb_and_member_flood(tmp_path: Path) -> None:
+    """20MB PAX 扩展头与 50k 空目录压缩炸弹必须被流式限制与 PAX 校验拦截。"""
+    src = _create_valid_source_dir(tmp_path)
+    base_tar = tmp_path / "base.tar.gz"
+    CheckpointArchiver().pack(src, base_tar)
+
+    # 1. 构造含 20 MB PAX 扩展头的归档
+    pax_bomb = tmp_path / "pax_bomb.tar.gz"
+    huge_val = "A" * (20 * 1024 * 1024)
+    with tarfile.open(base_tar, mode="r:gz") as r_tf, tarfile.open(
+        pax_bomb, mode="w:gz", format=tarfile.PAX_FORMAT
+    ) as w_tf:
+        for member in r_tf.getmembers():
+            fh = r_tf.extractfile(member)
+            data = fh.read() if fh is not None else None
+            if member.name == "surface/prompt.md":
+                member.pax_headers = {"comment": huge_val}
+            w_tf.addfile(member, io.BytesIO(data) if data is not None else None)
+
+    small_archiver = CheckpointArchiver(max_member_bytes=1024, max_total_bytes=4096, max_members=20)
+    with pytest.raises(CheckpointArchiveError, match="PAX|压缩炸弹|上限"):
+        small_archiver.verify(pax_bomb)
+
+    # 2. 构造 50,000 个空目录的压缩炸弹
+    flood_tar = tmp_path / "flood.tar.gz"
+    with tarfile.open(flood_tar, mode="w:gz", format=tarfile.USTAR_FORMAT) as w_tf:
+        for i in range(50_000):
+            info = tarfile.TarInfo(name=f"surface/d{i}/")
+            info.type = tarfile.DIRTYPE
+            w_tf.addfile(info)
+
+    with pytest.raises(CheckpointArchiveError, match="成员数量|上限"):
+        small_archiver.verify(flood_tar)
+
+
+def test_archive_blocks_file_dir_collision_and_extracts_atomically(tmp_path: Path) -> None:
+    """顶层文件 `surface` 与 `surface/a.md` 并存必须在 verify 阶段拒绝，且目标目录无残留。"""
+    src = _create_valid_source_dir(tmp_path)
+    good_tar = tmp_path / "good_atomic.tar.gz"
+    archiver = CheckpointArchiver()
+    archiver.pack(src, good_tar)
+
+    collision_tar = tmp_path / "collision.tar.gz"
+    with tarfile.open(good_tar, mode="r:gz") as r_tf, tarfile.open(collision_tar, mode="w:gz") as w_tf:
+        for member in r_tf.getmembers():
+            if member.name.rstrip("/") == "surface":
+                continue
+            fh = r_tf.extractfile(member)
+            data = fh.read() if fh is not None else None
+            w_tf.addfile(member, io.BytesIO(data) if data is not None else None)
+        fake_file = tarfile.TarInfo(name="surface")
+        fake_payload = b"clash"
+        fake_file.size = len(fake_payload)
+        w_tf.addfile(fake_file, io.BytesIO(fake_payload))
+
+    with pytest.raises(CheckpointArchiveError, match="路径冲突"):
+        archiver.verify(collision_tar)
+
+    # 反向顺序：常规文件 surface 出现在 surface/prompt.md 之前
+    collision_before = tmp_path / "collision_before.tar.gz"
+    with tarfile.open(good_tar, mode="r:gz") as r_tf, tarfile.open(collision_before, mode="w:gz") as w_tf:
+        fake_file = tarfile.TarInfo(name="surface")
+        fake_payload = b"clash"
+        fake_file.size = len(fake_payload)
+        w_tf.addfile(fake_file, io.BytesIO(fake_payload))
+        for member in r_tf.getmembers():
+            if member.name.rstrip("/") == "surface":
+                continue
+            fh = r_tf.extractfile(member)
+            data = fh.read() if fh is not None else None
+            w_tf.addfile(member, io.BytesIO(data) if data is not None else None)
+
+    with pytest.raises(CheckpointArchiveError, match="路径冲突"):
+        archiver.verify(collision_before)
+
+    dest = tmp_path / "atomic_dest"
+    with pytest.raises(CheckpointArchiveError, match="路径冲突"):
+        archiver.extract(collision_tar, dest)
+    assert not dest.exists()
+
+    # 正常原子解包覆盖旧目录
+    dest.mkdir()
+    (dest / "stale.txt").write_text("old", encoding="utf-8")
+    archiver.extract(good_tar, dest)
+    assert (dest / "surface" / "prompt.md").is_file()
+    assert not (dest / "stale.txt").exists()
+
+
+def test_archive_blocks_hardlink_and_uppercase_leak_glob(tmp_path: Path) -> None:
+    """pack() 必须拦截硬链接（st_nlink > 1）及大写变体 `.ENV`。"""
+    archiver = CheckpointArchiver()
+
+    # 硬链接
+    src_hl = _create_valid_source_dir(tmp_path / "hl")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("top-secret", encoding="utf-8")
+    os.link(outside_secret, src_hl / "surface" / "leak.txt")
+    with pytest.raises(CheckpointArchiveError, match="硬链接"):
+        archiver.pack(src_hl, tmp_path / "hl.tar.gz")
+
+    # 大小写敏感绕过 .ENV
+    src_env = _create_valid_source_dir(tmp_path / "env")
+    (src_env / "surface" / ".ENV").write_text("API_KEY=secret\n", encoding="utf-8")
+    with pytest.raises(CheckpointArchiveError, match="敏感泄密规则"):
+        archiver.pack(src_env, tmp_path / "env.tar.gz")

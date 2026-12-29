@@ -204,7 +204,7 @@ async def test_rest_trace_source_pagination_retry_and_leakage(tmp_path: Path) ->
     transport = httpx.MockTransport(handler)
     cursor_store = FileTraceCursorStore(tmp_path / "cursor.json")
     cfg = RestTraceSourceConfig(
-        base_url="http://internal.test",
+        base_url="https://internal.test",
         runtime_key="rt1",
         auth_token="secret-tok",
         page_size=10,
@@ -235,7 +235,7 @@ async def test_rest_trace_source_hmac_and_leakage_tripwire() -> None:
 
     transport = httpx.MockTransport(handler)
     strict_cfg = RestTraceSourceConfig(
-        base_url="http://internal.test",
+        base_url="https://internal.test",
         runtime_key="rt1",
         auth_mode="hmac",
         hmac_secret="my-hmac-secret",
@@ -247,7 +247,7 @@ async def test_rest_trace_source_hmac_and_leakage_tripwire() -> None:
             await src.fetch_page()
 
     drop_cfg = RestTraceSourceConfig(
-        base_url="http://internal.test",
+        base_url="https://internal.test",
         runtime_key="rt1",
         auth_mode="hmac",
         hmac_secret="my-hmac-secret",
@@ -258,3 +258,104 @@ async def test_rest_trace_source_hmac_and_leakage_tripwire() -> None:
         page = await src.fetch_page()
     assert [c.case_id for c in page.cases] == ["clean-1"]
     assert page.dropped_leaked_count == 1
+
+
+async def test_rest_trace_source_ssrf_and_credential_hardening() -> None:
+    """RestTraceSource 必须阻断 SSRF、云元数据、明文 http、凭据 repr 泄露与跨租户样本。"""
+    # 1. repr 不含明文凭据
+    cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="super-secret-bearer-token",
+        hmac_secret="super-secret-hmac-key",
+    )
+    rendered = repr(cfg)
+    assert "super-secret-bearer-token" not in rendered
+    assert "super-secret-hmac-key" not in rendered
+
+    # 2. 拒绝明文非回环 http、云元数据与 userinfo
+    for bad_url in (
+        "http://internal.svc",
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "https://metadata.google.internal",
+        "https://user:pass@internal.svc",
+        "ftp://internal.svc",
+    ):
+        with pytest.raises(ValueError):
+            RestTraceSourceConfig(base_url=bad_url, runtime_key="rt1", auth_token="tok")
+
+    # 本机回环与显式 allow_insecure_http 允许 http
+    RestTraceSourceConfig(base_url="http://127.0.0.1:8080", runtime_key="rt1", auth_token="tok")
+    RestTraceSourceConfig(base_url="http://localhost:8080", runtime_key="rt1", auth_token="tok")
+    RestTraceSourceConfig(
+        base_url="http://internal.svc",
+        runtime_key="rt1",
+        auth_token="tok",
+        allow_insecure_http=True,
+    )
+
+    # 3. 拒绝恶意 endpoint_path
+    for bad_path in (
+        "https://attacker.example/steal",
+        "//attacker.example/steal",
+        "internal/traces",
+        "/internal/traces?evil=1",
+        "/internal/traces#frag",
+    ):
+        with pytest.raises(ValueError):
+            RestTraceSourceConfig(
+                base_url="https://internal.svc",
+                runtime_key="rt1",
+                auth_token="tok",
+                endpoint_path=bad_path,
+            )
+
+    # 4. 即使调用方绕过构造强改 endpoint_path，运行时 origin 断言也必须拦截
+    tampered_cfg = RestTraceSourceConfig(base_url="https://internal.svc", runtime_key="rt1", auth_token="tok")
+    object.__setattr__(tampered_cfg, "endpoint_path", "https://attacker.example/steal")
+    async with httpx.AsyncClient(
+        base_url="https://internal.svc",
+        transport=httpx.MockTransport(lambda req: pytest.fail(f"SSRF leaked to {req.url}")),
+    ) as client:
+        src = RestTraceSource(tampered_cfg, client=client)
+        with pytest.raises(ValueError, match="endpoint_path|同源"):
+            await src.fetch_page()
+
+    # 5. extra_headers 不得覆盖 Authorization / 签名头；响应体上限与 runtime_key 归属校验生效
+    seen_headers: list[httpx.Headers] = []
+
+    def _ok_handler(req: httpx.Request) -> httpx.Response:
+        seen_headers.append(req.headers)
+        return httpx.Response(
+            200,
+            json={"items": [{"case_id": "x1", "runtime_key": "other_rt", "user_message": "hi"}]},
+        )
+
+    hdr_cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="real-tok",
+        extra_headers={"authorization": "Bearer spoofed", "X-Custom": "ok"},
+    )
+    async with httpx.AsyncClient(base_url=hdr_cfg.base_url, transport=httpx.MockTransport(_ok_handler)) as client:
+        src = RestTraceSource(hdr_cfg, client=client)
+        with pytest.raises(ValueError, match="runtime_key 不匹配"):
+            await src.fetch_page()
+    assert seen_headers[0].get_list("authorization") == ["Bearer real-tok"]
+    assert seen_headers[0].get("x-custom") == "ok"
+
+    # 响应体字节上限
+    big_cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="tok",
+        max_response_bytes=32,
+    )
+    async with httpx.AsyncClient(
+        base_url=big_cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b'{"items": ["' + b"x" * 100 + b'"]}')),
+    ) as client:
+        src = RestTraceSource(big_cfg, client=client)
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            await src.fetch_page()

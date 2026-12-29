@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     ModeSpec,
@@ -304,13 +308,158 @@ async def test_engine_keep_base_and_worker_budget_exceeded(tmp_path: Path) -> No
         return httpx.Response(200, json={"ok": True})
 
     async with httpx.AsyncClient(
-        base_url="http://internal.test",
+        base_url="https://internal.test",
         transport=httpx.MockTransport(_rest_handler),
     ) as client:
-        reporter = RestStageReporter(base_url="http://internal.test", auth_token="tok", client=client)
+        reporter = RestStageReporter(base_url="https://internal.test", auth_token="tok", client=client)
         budget_worker = EvolveWorker(low_budget_engine, reporter=reporter)
         budget_out = await budget_worker.run(evolve_run_id="r-budget", checkpoint_id="ckpt-b", cases=cases)
 
     assert budget_out.final_stage == "budget_exceeded"
     assert budget_out.budget_exceeded is True
     assert reported[-1]["stage"] == "budget_exceeded"
+
+
+async def test_engine_and_worker_block_checkpoint_id_traversal(tmp_path: Path) -> None:
+    """`checkpoint_id='../../persistent/demo_rt'` 必须在入口拦截，绝不得误删 `persistent/`。"""
+
+    class _NoGen:
+        async def generate(
+            self,
+            dimension: ProposalDimension,
+            *,
+            evidence_dir: Path,
+            base_bundle: HarnessBundle,
+            validation_feedback: tuple[str, ...] = (),
+            attempt: int = 0,
+        ) -> EvolveProposal | None:
+            _ = (dimension, evidence_dir, base_bundle, validation_feedback, attempt)
+            return None
+
+    target = _StubTarget()
+    ws = EpochGitWorkspace(tmp_path, target.runtime_key)
+    lib = ExperienceLibrary(tmp_path, target.runtime_key)
+    sentinel_dir = tmp_path / "persistent" / "demo_rt"
+    sentinel_dir.mkdir(parents=True)
+    sentinel_file = sentinel_dir / "precious.md"
+    sentinel_file.write_text("keep-me", encoding="utf-8")
+
+    engine = EvolveEngine(target, ws, lib, _NoGen())
+    worker = EvolveWorker(engine)
+    cases = [TraceCase(case_id="c1", runtime_key=target.runtime_key)]
+
+    for bad_id in ("../../persistent/demo_rt", "ckpt:v1", "ckpt.lock", "ckpt."):
+        with pytest.raises(ValueError, match="checkpoint_id"):
+            await engine.run_round(cases, checkpoint_id=bad_id)
+        with pytest.raises(ValueError, match="checkpoint_id"):
+            await worker.run(evolve_run_id="r-bad", checkpoint_id=bad_id, cases=cases)
+
+    assert sentinel_file.read_text(encoding="utf-8") == "keep-me"
+
+    # 软链 evidence_dir 指向 persistent 必须被拒绝
+    sym_ev = tmp_path / "ev_link"
+    os.symlink(sentinel_dir, sym_ev)
+    with pytest.raises(ValueError, match="符号链接|persistent"):
+        engine.build_evidence_tree(sym_ev, cases=cases, bundle=target.base_bundle)
+    assert sentinel_file.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_rest_stage_reporter_ssrf_and_worker_cli(tmp_path: Path) -> None:
+    """RestStageReporter 必须阻断 SSRF 与明文 http；worker 模块支持 `--help` 与 `--check-config`。"""
+    with pytest.raises(ValueError):
+        RestStageReporter(base_url="http://internal.svc", auth_token="secret-tok")
+    with pytest.raises(ValueError):
+        RestStageReporter(base_url="https://169.254.169.254", auth_token="secret-tok")
+    with pytest.raises(ValueError):
+        RestStageReporter(
+            base_url="https://internal.svc",
+            auth_token="secret-tok",
+            endpoint_path="https://attacker.example/steal",
+        )
+    reporter = RestStageReporter(base_url="https://internal.svc", auth_token="secret-tok")
+    assert "secret-tok" not in repr(reporter)
+
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "tidaltolabs.agent_evolve.worker", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "--check-config" in help_proc.stdout
+
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tidaltolabs.agent_evolve.worker",
+            "--runtime-key",
+            "demo_rt",
+            "--workspace-root",
+            str(tmp_path / "ws"),
+            "--trace-api-url",
+            "https://internal.svc",
+            "--report-api-url",
+            "https://internal.svc",
+            "--check-config",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tidaltolabs.agent_evolve.worker",
+            "--runtime-key",
+            "demo_rt",
+            "--workspace-root",
+            str(tmp_path / "ws"),
+            "--trace-api-url",
+            "http://internal.svc",
+            "--check-config",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 2
+
+    # 直接调用 main() 覆盖进程内路径（含无 --check-config 与非法参数）
+    from tidaltolabs.agent_evolve.worker import main as worker_main
+
+    assert (
+        worker_main(
+            [
+                "--runtime-key",
+                "demo_rt",
+                "--workspace-root",
+                str(tmp_path / "ws"),
+                "--trace-api-url",
+                "https://internal.svc",
+                "--report-api-url",
+                "https://internal.svc",
+                "--checkpoint-id",
+                "ckpt-1",
+                "--check-config",
+            ]
+        )
+        == 0
+    )
+    assert worker_main(["--runtime-key", "demo_rt", "--workspace-root", str(tmp_path / "ws")]) == 1
+    assert (
+        worker_main(
+            [
+                "--runtime-key",
+                "demo_rt",
+                "--workspace-root",
+                str(tmp_path / "ws"),
+                "--checkpoint-id",
+                "../x",
+            ]
+        )
+        == 2
+    )

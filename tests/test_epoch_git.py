@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import tarfile
 from pathlib import Path
 
 import pytest
 
-from tidaltolabs.agent_evolve import EpochGitWorkspace, ExperienceLibrary, make_experience_entry
+from tidaltolabs.agent_evolve import EpochGitWorkspace, EpochState, ExperienceLibrary, make_experience_entry
 
 
 def _init_baseline_repo(repo_dir: Path) -> str:
@@ -139,3 +141,112 @@ def test_commit_checkpoint_validates_git_apply_check(tmp_path: Path) -> None:
             patch_content=bad_patch,
             apply_check_repo=app_repo,
         )
+
+
+def test_epoch_state_rejects_traversal_and_archive_filters_symlinks(tmp_path: Path) -> None:
+    """篡改 `.epoch_state.json` 越界 `epoch_id` 必须拦截，归档旧代必须跳过软链。"""
+    with pytest.raises(ValueError, match="epoch_id"):
+        EpochState.from_dict(
+            {
+                "runtime_key": "demo_rt",
+                "epoch_id": "../../persistent/demo_rt",
+                "app_version": "1.0.0",
+                "app_base_commit": "abc123",
+                "initial_commit": "def456",
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+        )
+
+    ws = EpochGitWorkspace(tmp_path, "demo_rt")
+    ws.sync_epoch(
+        app_version="1.0.0",
+        app_base_commit="abc123",
+        surface_files={"surface/prompt.md": "v1\n"},
+    )
+    # 在 repo_dir 中放入符号链接，换代归档时必须被过滤
+    link_path = ws.repo_dir / "link.txt"
+    os.symlink("/etc/passwd", link_path)
+
+    r2 = ws.sync_epoch(
+        app_version="2.0.0",
+        app_base_commit="def456",
+        surface_files={"surface/prompt.md": "v2\n"},
+    )
+    assert r2.archived_path is not None
+    with tarfile.open(r2.archived_path, mode="r:gz") as tf:
+        assert not any(m.issym() or m.islnk() for m in tf.getmembers())
+        assert not any(m.name.endswith("link.txt") for m in tf.getmembers())
+
+    # 篡改 .epoch_state.json 后换代必须直接拒绝，绝不写入 archives_dir 之外
+    persistent_marker = ws.persistent_dir / "keep.txt"
+    persistent_marker.write_text("do-not-touch", encoding="utf-8")
+    state_file = ws.repo_dir / ".epoch_state.json"
+    tampered = json.loads(state_file.read_text(encoding="utf-8"))
+    tampered["epoch_id"] = "../../persistent/demo_rt"
+    state_file.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="epoch_id"):
+        ws.sync_epoch(
+            app_version="3.0.0",
+            app_base_commit="ghi789",
+            surface_files={"surface/prompt.md": "v3\n"},
+        )
+    assert persistent_marker.read_text(encoding="utf-8") == "do-not-touch"
+    assert not any(p.name.startswith("demo_rt-") for p in (tmp_path / "persistent").iterdir())
+
+
+def test_epoch_git_rejects_invalid_tags_symlink_patches_and_symlink_root(tmp_path: Path) -> None:
+    """非法 tag 字符不得留下脏提交；120000 软链/二进制补丁与软链 epoch_git 必须拒绝。"""
+    app_repo = tmp_path / "app_repo"
+    base_sha = _init_baseline_repo(app_repo)
+
+    ws = EpochGitWorkspace(tmp_path / "evolve_root", "rt_sec")
+    ws.sync_epoch(
+        app_version="1.3.0",
+        app_base_commit=base_sha,
+        surface_files={"surface/prompt.md": "base\n"},
+    )
+    assert ws.commit_count() == 1
+
+    for bad_id in ("ckpt:v1", "ckpt.lock", "ckpt.", "../../pwn"):
+        with pytest.raises(ValueError):
+            ws.commit_checkpoint(
+                checkpoint_id=bad_id,
+                surface_files={"surface/prompt.md": "dirty\n"},
+            )
+    assert ws.commit_count() == 1
+
+    symlink_patch = (
+        "diff --git a/evil_link b/evil_link\n"
+        "new file mode 120000\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/evil_link\n"
+        "@@ -0,0 +1 @@\n"
+        "+/etc/passwd\n"
+    )
+    assert ws.verify_patch_applies(symlink_patch, app_repo) is False
+
+    binary_patch = (
+        "diff --git a/bin.dat b/bin.dat\n"
+        "new file mode 100644\n"
+        "GIT binary patch\n"
+        "literal 4\n"
+        "LcmZQzU|<0U00000\n"
+    )
+    assert ws.verify_patch_applies(binary_patch, app_repo) is False
+
+    # epoch_git 若被软链指向 persistent/ 必须拒绝清理
+    root2 = tmp_path / "sym_root"
+    (root2 / "persistent" / "rt_sym").mkdir(parents=True)
+    sentinel = root2 / "persistent" / "rt_sym" / "important.md"
+    sentinel.write_text("safe", encoding="utf-8")
+    os.symlink(root2 / "persistent", root2 / "epoch_git")
+    ws2 = EpochGitWorkspace(root2, "rt_sym")
+    with pytest.raises(ValueError, match="符号链接|边界"):
+        ws2.sync_epoch(
+            app_version="1.0.0",
+            app_base_commit="abc123",
+            surface_files={"surface/prompt.md": "x\n"},
+        )
+    assert sentinel.read_text(encoding="utf-8") == "safe"

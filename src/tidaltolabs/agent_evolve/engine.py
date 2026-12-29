@@ -20,6 +20,7 @@ from tidaltolabs.agent_core.checkpoint import (
     ShadowCallRecord,
     SurfaceValidationReport,
     SurfaceValidator,
+    validate_checkpoint_id,
 )
 from tidaltolabs.agent_eval import (
     DEFAULT_VERDICT_MARKERS,
@@ -168,6 +169,39 @@ class EvolveEngine:
             verdict_markers=(*DEFAULT_VERDICT_MARKERS, *self.config.extra_verdict_markers),
         )
 
+    def _assert_safe_removable_dir(self, path: Path, *, expected_parent: Path | None = None, label: str) -> Path:
+        """强制校验待删除/重建目录非符号链接且严格位于受控边界内，防止误删 `persistent/`。"""
+        if path.is_symlink():
+            raise ValueError(f"{label} 严禁为符号链接: {path}")
+        resolved = path.resolve()
+        persistent_resolved = self.workspace.persistent_dir.resolve()
+        persistent_root = (self.workspace.root_dir / "persistent").resolve()
+        for protected in (persistent_resolved, persistent_root, self.workspace.root_dir.resolve()):
+            if resolved == protected:
+                raise ValueError(f"{label} 不得指向受保护根目录: {resolved}")
+            if protected in (persistent_resolved, persistent_root):
+                try:
+                    resolved.relative_to(protected)
+                except ValueError:
+                    pass
+                else:
+                    raise ValueError(f"{label} 不得位于 persistent/ 持久区: {resolved}")
+        try:
+            persistent_root.relative_to(resolved)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f"{label} 不得为 persistent/ 持久区的祖先目录: {resolved}")
+        if expected_parent is not None:
+            parent_resolved = expected_parent.resolve()
+            try:
+                resolved.relative_to(parent_resolved)
+            except ValueError as exc:
+                raise ValueError(f"{label} 逃逸受控父目录 {parent_resolved}: {resolved}") from exc
+            if resolved == parent_resolved:
+                raise ValueError(f"{label} 不能等同于受控父目录: {parent_resolved}")
+        return resolved
+
     def build_evidence_tree(
         self,
         output_dir: Path,
@@ -176,9 +210,11 @@ class EvolveEngine:
         bundle: HarnessBundle,
     ) -> Path:
         """构建受 `read_allowlist` 与 `LeakageTripwire` 严格约束的只读证据树。"""
-        if output_dir.exists():
-            shutil.rmtree(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
+        resolved_out = self._assert_safe_removable_dir(output_dir, label="target_evidence_dir")
+        if resolved_out.exists():
+            shutil.rmtree(resolved_out)
+        resolved_out.mkdir(parents=True, exist_ok=True)
+        output_dir = resolved_out
 
         spec = self.target.surface_spec
         surface_files = self.target.export_surface_files(bundle)
@@ -396,7 +432,16 @@ class EvolveEngine:
         epoch_id: str,
     ) -> ArchivePackResult:
         """构建固定 6 项规范目录并打包为确定性 `.tar.gz`。"""
-        staging_root = output_path.parent / f".staging_{checkpoint.checkpoint_id}"
+        clean_ckpt_id = validate_checkpoint_id(checkpoint.checkpoint_id)
+        if output_path.is_symlink():
+            raise ValueError(f"archive_path 严禁为符号链接: {output_path}")
+        resolved_output = output_path.resolve()
+        staging_raw = resolved_output.parent / f".staging_{clean_ckpt_id}"
+        staging_root = self._assert_safe_removable_dir(
+            staging_raw,
+            expected_parent=resolved_output.parent,
+            label="staging_root",
+        )
         if staging_root.exists():
             shutil.rmtree(staging_root)
         try:
@@ -461,7 +506,7 @@ class EvolveEngine:
             ]
             (staging_root / "EVIDENCE.md").write_text("\n".join(evidence_lines), encoding="utf-8")
 
-            return self.archiver.pack(staging_root, output_path)
+            return self.archiver.pack(staging_root, resolved_output)
         finally:
             if staging_root.exists():
                 shutil.rmtree(staging_root, ignore_errors=True)
@@ -475,6 +520,24 @@ class EvolveEngine:
         budget_guard: EvolveBudgetGuard | None = None,
     ) -> EvolveResult:
         """执行一轮完整的离线 `INV × DOM` 对比演进与收口。"""
+        clean_checkpoint_id = validate_checkpoint_id(checkpoint_id)
+        if evidence_dir is None:
+            evidence_base = self.workspace.root_dir / "evidence" / self.target.runtime_key
+            if evidence_base.is_symlink() or (self.workspace.root_dir / "evidence").is_symlink():
+                raise ValueError(f"evidence 根目录严禁为符号链接: {evidence_base}")
+            raw_evidence_dir = evidence_base / clean_checkpoint_id
+            target_evidence_dir = self._assert_safe_removable_dir(
+                raw_evidence_dir,
+                expected_parent=evidence_base,
+                label="target_evidence_dir",
+            )
+        else:
+            raw_evidence_dir = Path(evidence_dir)
+            target_evidence_dir = self._assert_safe_removable_dir(
+                raw_evidence_dir,
+                label="target_evidence_dir",
+            )
+
         base_bundle = self.target.base_bundle
         base_surface = self.target.export_surface_files(base_bundle)
         epoch_res = self.workspace.sync_epoch(
@@ -490,11 +553,6 @@ class EvolveEngine:
             max_calls=self.config.max_calls,
         )
 
-        target_evidence_dir = (
-            Path(evidence_dir)
-            if evidence_dir is not None
-            else (self.workspace.root_dir / "evidence" / self.target.runtime_key / checkpoint_id)
-        )
         self.build_evidence_tree(target_evidence_dir, cases=cases, bundle=base_bundle)
 
         baseline_eval = await self.target.evaluate_three_sets(base_bundle, diag_cases=cases)
@@ -540,7 +598,7 @@ class EvolveEngine:
         if not accepted:
             self.library.record_no_entry(
                 domain=self.config.domain,
-                checkpoint_id=checkpoint_id,
+                checkpoint_id=clean_checkpoint_id,
                 epoch_id=epoch_id,
                 reason="本轮无候选通过 Static/ThreeSetGate，执行 KEEP_BASE。",
             )
@@ -572,19 +630,29 @@ class EvolveEngine:
 
         checkpoint = HarnessCheckpoint(
             runtime_key=self.target.runtime_key,
-            checkpoint_id=checkpoint_id,
+            checkpoint_id=clean_checkpoint_id,
             bundle=winner_prop.bundle,
             app_version=self.target.app_version,
             app_base_commit=self.target.app_base_commit,
             eval_summary=winner.gate_verdict.to_dict(),
         )
 
-        archive_base = (
+        archive_base_raw = (
             Path(self.config.archive_dir)
             if self.config.archive_dir is not None
             else (self.workspace.archives_dir / "bundles")
         )
-        archive_path = archive_base / f"{checkpoint_id}.tar.gz"
+        if archive_base_raw.is_symlink():
+            raise ValueError(f"archive_dir 严禁为符号链接: {archive_base_raw}")
+        archive_base = archive_base_raw.resolve()
+        archive_path_raw = archive_base / f"{clean_checkpoint_id}.tar.gz"
+        if archive_path_raw.is_symlink():
+            raise ValueError(f"archive_path 严禁为符号链接: {archive_path_raw}")
+        archive_path = archive_path_raw.resolve()
+        try:
+            archive_path.relative_to(archive_base)
+        except ValueError as exc:
+            raise ValueError(f"archive_path 逃逸 archive_dir 边界: {archive_path}") from exc
         archive_result = self._build_and_pack_archive(
             checkpoint=checkpoint,
             proposal=winner_prop,
@@ -596,7 +664,7 @@ class EvolveEngine:
         )
 
         commit_result = self.workspace.commit_checkpoint(
-            checkpoint_id=checkpoint_id,
+            checkpoint_id=clean_checkpoint_id,
             surface_files=self.target.export_surface_files(winner_prop.bundle),
             summary=winner_prop.rationale or f"{winner.dimension} 候选通过三集门禁",
             extra_manifest={
@@ -613,9 +681,9 @@ class EvolveEngine:
         domain = winner_prop.domain or self.config.domain
         self.library.record_entry(
             make_experience_entry(
-                entry_id=f"{checkpoint_id}-{winner.proposal_id}",
+                entry_id=f"{clean_checkpoint_id}-{winner.proposal_id}",
                 domain=domain,
-                checkpoint_id=checkpoint_id,
+                checkpoint_id=clean_checkpoint_id,
                 epoch_id=epoch_id,
                 attribution=attribution,
                 dimension=winner.dimension,
@@ -631,7 +699,7 @@ class EvolveEngine:
             epoch_id=epoch_id,
             dataset_sha256=dataset_sha,
             selected_proposal_id=winner.proposal_id,
-            checkpoint_id=checkpoint_id,
+            checkpoint_id=clean_checkpoint_id,
             outcomes=tuple(outcomes),
             baseline_eval=baseline_eval,
             selected_eval=winner.evaluation,

@@ -17,11 +17,56 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from tidaltolabs.agent_core.checkpoint import validate_relative_path, validate_runtime_key
+from tidaltolabs.agent_core.checkpoint import (
+    validate_checkpoint_id,
+    validate_relative_path,
+    validate_runtime_key,
+)
 
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+# 严格对齐 agent-core / agent-runtime 安全标识符规范（移除 ':'，禁控制字符、末尾 '.' 与 '.lock'）
+_SAFE_EPOCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FORBIDDEN_PATCH_LINE_RE = re.compile(
+    r"^(?:new file mode 120000|deleted file mode 120000|old mode 120000"
+    r"|new mode 120000|GIT binary patch|Binary files )",
+    re.MULTILINE,
+)
 _DEFAULT_GIT_USER_NAME = "TidaltoLabs Evolve Bot"
 _DEFAULT_GIT_USER_EMAIL = "evolve-bot@tidaltolabs.local"
+
+
+def _has_control_char(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _validate_epoch_id(epoch_id: str) -> str:
+    """严格校验 epoch_id（禁路径分隔符、冒号、盘符、'..'、控制字符、末尾 '.' 与 '.lock'）。"""
+    if not isinstance(epoch_id, str):
+        raise ValueError("epoch_id 必须为字符串")
+    if _has_control_char(epoch_id):
+        raise ValueError(f"epoch_id 包含控制字符: {epoch_id!r}")
+    if not epoch_id or epoch_id != epoch_id.strip():
+        raise ValueError(f"epoch_id 不能为空或包含首尾空白: {epoch_id!r}")
+    if ".." in epoch_id or "/" in epoch_id or "\\" in epoch_id or ":" in epoch_id:
+        raise ValueError(f"epoch_id 包含非法路径或盘符字符: {epoch_id!r}")
+    if epoch_id.endswith(".") or epoch_id.lower().endswith(".lock"):
+        raise ValueError(f"epoch_id 不能以 '.' 或 '.lock' 结尾: {epoch_id!r}")
+    if not _SAFE_EPOCH_ID_RE.fullmatch(epoch_id):
+        raise ValueError(f"epoch_id 格式非法: {epoch_id!r}")
+    return epoch_id
+
+
+def _reject_symlink_or_hardlink(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """归档旧工作 Git 时过滤符号链接与硬链接，避免带入越界链接。"""
+    if tarinfo.issym() or tarinfo.islnk():
+        return None
+    return tarinfo
+
+
+def _is_patch_safe(patch_content: str) -> bool:
+    """预检补丁文本：拒绝符号链接模式（120000）与二进制补丁。"""
+    if "\x00" in patch_content:
+        return False
+    return _FORBIDDEN_PATCH_LINE_RE.search(patch_content) is None
 
 
 def _utc_now_iso() -> str:
@@ -86,10 +131,10 @@ class EpochState:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EpochState:
-        """从字典反序列化世代状态。"""
+        """从字典反序列化世代状态并严格校验 runtime_key 与 epoch_id。"""
         return cls(
-            runtime_key=str(data["runtime_key"]),
-            epoch_id=str(data["epoch_id"]),
+            runtime_key=validate_runtime_key(str(data["runtime_key"])),
+            epoch_id=_validate_epoch_id(str(data["epoch_id"])),
             app_version=str(data["app_version"]),
             app_base_commit=str(data["app_base_commit"]),
             initial_commit=str(data["initial_commit"]),
@@ -181,28 +226,79 @@ class EpochGitWorkspace:
         proc = _run_git(["rev-list", "--count", "HEAD"], cwd=self.repo_dir)
         return int(proc.stdout.strip())
 
+    def _ensure_repo_dir_confined(self) -> Path:
+        """断言工作 Git 目录未通过软链逃逸 `root_dir/epoch_git` 边界。"""
+        epoch_git_parent = self.root_dir / "epoch_git"
+        if epoch_git_parent.is_symlink():
+            raise ValueError(f"epoch_git 目录严禁为符号链接: {epoch_git_parent}")
+        if self.repo_dir.is_symlink():
+            raise ValueError(f"repo_dir 严禁为符号链接: {self.repo_dir}")
+        parent_resolved = epoch_git_parent.resolve()
+        repo_resolved = self.repo_dir.resolve()
+        try:
+            repo_resolved.relative_to(parent_resolved)
+        except ValueError as exc:
+            raise ValueError(f"repo_dir 逃逸 epoch_git 边界: {repo_resolved}") from exc
+        if repo_resolved == parent_resolved:
+            raise ValueError("repo_dir 不能等同于 epoch_git 根目录")
+        return repo_resolved
+
     def _archive_current_repo(self, state: EpochState) -> Path:
-        """将旧世代完整工作 Git 打包归档至 `archives/<runtime_key>/<old_epoch>/workspace.tar.gz`。"""
+        """将旧世代完整工作 Git 原子打包归档至 `archives/<runtime_key>/<old_epoch>/workspace.tar.gz`。"""
+        clean_epoch_id = _validate_epoch_id(state.epoch_id)
+        if self.archives_dir.is_symlink() or (self.root_dir / "archives").is_symlink():
+            raise ValueError(f"archives_dir 严禁为符号链接: {self.archives_dir}")
         self.archives_dir.mkdir(parents=True, exist_ok=True)
-        epoch_archive_dir = self.archives_dir / state.epoch_id
+        archives_root = self.archives_dir.resolve()
+        epoch_archive_dir = self.archives_dir / clean_epoch_id
         # 若同 epoch_id 已归档，追加短哈希后缀避免静默覆盖历史归档
         if epoch_archive_dir.exists():
             suffix = hashlib.sha256(_utc_now_iso().encode("utf-8")).hexdigest()[:8]
-            epoch_archive_dir = self.archives_dir / f"{state.epoch_id}-{suffix}"
-        epoch_archive_dir.mkdir(parents=True, exist_ok=True)
+            epoch_archive_dir = self.archives_dir / f"{clean_epoch_id}-{suffix}"
+        if epoch_archive_dir.is_symlink():
+            raise ValueError(f"epoch_archive_dir 严禁为符号链接: {epoch_archive_dir}")
+        resolved_archive_dir = epoch_archive_dir.resolve()
+        try:
+            resolved_archive_dir.relative_to(archives_root)
+        except ValueError as exc:
+            raise ValueError(f"epoch_archive_dir 逃逸 archives_dir 边界: {resolved_archive_dir}") from exc
+        if resolved_archive_dir == archives_root:
+            raise ValueError("epoch_archive_dir 不能等同于 archives_dir 根目录")
+        resolved_archive_dir.mkdir(parents=True, exist_ok=True)
 
-        archive_path = epoch_archive_dir / "workspace.tar.gz"
-        with tarfile.open(archive_path, mode="w:gz") as tf:
-            tf.add(self.repo_dir, arcname=state.epoch_id)
-        (epoch_archive_dir / "epoch_state.json").write_text(
-            json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2),
-            encoding="utf-8",
-        )
+        archive_path = resolved_archive_dir / "workspace.tar.gz"
+        fd, tmp_tar_name = tempfile.mkstemp(prefix=".epoch_arch_", suffix=".tmp", dir=str(resolved_archive_dir))
+        os.close(fd)
+        tmp_tar_path = Path(tmp_tar_name)
+        try:
+            with tarfile.open(tmp_tar_path, mode="w:gz") as tf:
+                tf.add(self.repo_dir, arcname=clean_epoch_id, filter=_reject_symlink_or_hardlink)
+            os.replace(tmp_tar_path, archive_path)
+        except BaseException:
+            tmp_tar_path.unlink(missing_ok=True)
+            raise
+
+        state_payload = json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2)
+        state_path = resolved_archive_dir / "epoch_state.json"
+        fd_s, tmp_state_name = tempfile.mkstemp(prefix=".epoch_state_", suffix=".tmp", dir=str(resolved_archive_dir))
+        tmp_state_path = Path(tmp_state_name)
+        try:
+            with os.fdopen(fd_s, "w", encoding="utf-8") as fh:
+                fh.write(state_payload)
+            os.replace(tmp_state_path, state_path)
+        except BaseException:
+            tmp_state_path.unlink(missing_ok=True)
+            raise
         return archive_path
 
     def _write_surface_files(self, surface_files: Mapping[str, str]) -> list[str]:
         """受控写入 `surface/` 目录，严格拒绝路径穿越与绝对路径。"""
+        repo_resolved = self._ensure_repo_dir_confined()
         surface_root = self.repo_dir / "surface"
+        if surface_root.is_symlink():
+            raise ValueError(f"surface 目录严禁为符号链接: {surface_root}")
+        surface_resolved = surface_root.resolve()
+        surface_resolved.relative_to(repo_resolved)
         if surface_root.exists():
             shutil.rmtree(surface_root)
         surface_root.mkdir(parents=True, exist_ok=True)
@@ -258,6 +354,7 @@ class EpochGitWorkspace:
     ) -> EpochResetResult:
         """同步并锚定当前世代；若版本或基线提交变化，先归档旧代再重置为 0 历史初始提交。"""
         self.preflight()
+        self._ensure_repo_dir_confined()
         clean_version = app_version.strip()
         clean_commit = app_base_commit.strip()
         if not clean_version:
@@ -282,7 +379,9 @@ class EpochGitWorkspace:
 
         archived_path: Path | None = None
         previous_epoch_id: str | None = None
-        if self.repo_dir.exists() and (self.repo_dir / ".git").exists():
+        if self.repo_dir.exists() and (
+            (self.repo_dir / ".git").exists() or any(self.repo_dir.iterdir())
+        ):
             if existing is not None:
                 previous_epoch_id = existing.epoch_id
                 archived_path = self._archive_current_repo(existing)
@@ -298,7 +397,8 @@ class EpochGitWorkspace:
                 previous_epoch_id = legacy_state.epoch_id
                 archived_path = self._archive_current_repo(legacy_state)
 
-        # 仅清空 epoch_git/<runtime_key>/；persistent/<runtime_key>/ 永不触碰
+        # 仅清空已确认边界内的 epoch_git/<runtime_key>/；persistent/<runtime_key>/ 永不触碰
+        self._ensure_repo_dir_confined()
         if self.repo_dir.exists():
             shutil.rmtree(self.repo_dir)
         self.repo_dir.mkdir(parents=True, exist_ok=True)
@@ -344,7 +444,9 @@ class EpochGitWorkspace:
 
     @staticmethod
     def verify_patch_applies(patch_content: str, repo_path: str | Path) -> bool:
-        """在指定只读基线仓库上执行 `git apply --check` 验证 `.patch` 可干净应用。"""
+        """在指定只读基线仓库上执行安全预检与 `git apply --check --` 验证 `.patch` 可干净应用。"""
+        if not _is_patch_safe(patch_content):
+            return False
         target = Path(repo_path).resolve()
         if not (target / ".git").exists():
             raise ValueError(f"apply_check_repo 不是有效 Git 仓库: {target}")
@@ -352,7 +454,7 @@ class EpochGitWorkspace:
             tf.write(patch_content)
             tmp_patch = Path(tf.name)
         try:
-            proc = _run_git(["apply", "--check", str(tmp_patch)], cwd=target, check=False)
+            proc = _run_git(["apply", "--check", "--", str(tmp_patch)], cwd=target, check=False)
             return proc.returncode == 0
         finally:
             tmp_patch.unlink(missing_ok=True)
@@ -369,9 +471,16 @@ class EpochGitWorkspace:
         apply_check_repo: str | Path | None = None,
     ) -> CheckpointCommitResult:
         """收敛通过后原子提交 Checkpoint Commit + Tag `ckpt/<id>` 并生成规范化 diff。"""
-        clean_id = checkpoint_id.strip()
-        if not _SAFE_ID_RE.fullmatch(clean_id) or ".." in clean_id or "/" in clean_id:
-            raise ValueError(f"checkpoint_id 非法: {checkpoint_id!r}")
+        self._ensure_repo_dir_confined()
+        clean_id = validate_checkpoint_id(checkpoint_id)
+        tag_name = f"ckpt/{clean_id}"
+        ref_check = _run_git(
+            ["check-ref-format", "--allow-onelevel", f"refs/tags/{tag_name}"],
+            cwd=self.repo_dir if self.repo_dir.exists() else self.root_dir,
+            check=False,
+        )
+        if ref_check.returncode != 0:
+            raise ValueError(f"checkpoint_id 不是合法 Git tag 名称: {checkpoint_id!r}")
         state = self.load_state()
         if state is None:
             raise RuntimeError("工作 Git 尚未初始化世代，请先调用 sync_epoch()")
@@ -409,7 +518,6 @@ class EpochGitWorkspace:
         commit_msg = f"feat(ckpt): {clean_id}\n\n{msg_body}"
         _run_git(["commit", "--allow-empty", "-m", commit_msg], cwd=self.repo_dir)
         commit_sha = _run_git(["rev-parse", "HEAD"], cwd=self.repo_dir).stdout.strip()
-        tag_name = f"ckpt/{clean_id}"
         _run_git(["tag", "-f", tag_name, commit_sha], cwd=self.repo_dir)
         diff_text = _run_git(["diff", state.initial_commit, commit_sha, "--", "surface"], cwd=self.repo_dir).stdout
         return CheckpointCommitResult(

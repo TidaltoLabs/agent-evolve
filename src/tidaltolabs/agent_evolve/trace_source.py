@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -13,12 +14,141 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
+from tidaltolabs.agent_core.checkpoint import validate_runtime_key
 from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, LeakageError, LeakageTripwire
 
 from tidaltolabs.agent_evolve.target import TraceCase
 
 AuthMode = Literal["bearer", "hmac"]
 SleepFn = Callable[[float], Awaitable[None]]
+
+_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+    }
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_RESERVED_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "accept",
+        "authorization",
+        "x-evolve-key-id",
+        "x-evolve-timestamp",
+        "x-evolve-signature",
+    }
+)
+
+
+def _has_control_char(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _normalized_port(url: httpx.URL) -> int | None:
+    if url.port is not None:
+        return url.port
+    if url.scheme == "https":
+        return 443
+    if url.scheme == "http":
+        return 80
+    return None
+
+
+def _is_metadata_or_disallowed_ip(host: str) -> str | None:
+    """拦截云元数据主机名与链路本地/未指定 IP 地址（防 SSRF）。"""
+    host_norm = host.strip().lower().rstrip(".")
+    if not host_norm:
+        return "主机名不能为空"
+    if host_norm in _METADATA_HOSTS or host_norm.endswith(".metadata.google.internal"):
+        return f"禁止访问云元数据主机: {host!r}"
+    raw_ip = host_norm.strip("[]")
+    if "%" in raw_ip:
+        raw_ip = raw_ip.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return None
+    check_addr: ipaddress.IPv4Address | ipaddress.IPv6Address = addr
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        check_addr = addr.ipv4_mapped
+    if check_addr.is_link_local:
+        return f"禁止访问链路本地/元数据网段地址: {host!r}"
+    if check_addr.is_unspecified:
+        return f"禁止访问未指定地址: {host!r}"
+    return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    host_norm = host.strip().lower().rstrip(".")
+    if host_norm in _LOOPBACK_HOSTS:
+        return True
+    raw_ip = host_norm.strip("[]")
+    if "%" in raw_ip:
+        raw_ip = raw_ip.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def validate_internal_base_url(base_url: str, *, allow_insecure_http: bool = False) -> httpx.URL:
+    """严格校验内部 REST 服务 `base_url`：默认仅允许 `https://`，拒绝 userinfo 与云元数据地址。"""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url 不能为空")
+    if _has_control_char(base_url):
+        raise ValueError(f"base_url 包含控制字符: {base_url!r}")
+    cleaned = base_url.strip()
+    try:
+        parsed = httpx.URL(cleaned)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"base_url 不是合法 URL: {base_url!r}") from exc
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError(f"base_url 仅支持 https://（或受控 http://），实际为: {parsed.scheme!r}")
+    if parsed.userinfo or parsed.username or parsed.password:
+        raise ValueError("base_url 禁止包含 userinfo（username/password）")
+    if not parsed.host:
+        raise ValueError(f"base_url 缺少主机名: {base_url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError("base_url 禁止包含 query 或 fragment")
+    ip_err = _is_metadata_or_disallowed_ip(parsed.host)
+    if ip_err is not None:
+        raise ValueError(ip_err)
+    if parsed.scheme == "http" and not (allow_insecure_http or _is_loopback_host(parsed.host)):
+        raise ValueError(
+            "默认禁止明文 http:// 传输凭据；仅允许 https://、本机回环地址，或显式设置 allow_insecure_http=True"
+        )
+    return parsed
+
+
+def validate_endpoint_path(endpoint_path: str) -> str:
+    """严格校验相对 `endpoint_path`：必须以单个 `/` 开头，禁 `//`、`://`、`?`、`#` 与控制字符。"""
+    if not isinstance(endpoint_path, str) or not endpoint_path:
+        raise ValueError("endpoint_path 不能为空")
+    if _has_control_char(endpoint_path):
+        raise ValueError(f"endpoint_path 包含控制字符: {endpoint_path!r}")
+    if not endpoint_path.startswith("/") or endpoint_path.startswith("//"):
+        raise ValueError(f"endpoint_path 必须以单个 '/' 开头（拒绝绝对 URL 与协议相对路径）: {endpoint_path!r}")
+    if "://" in endpoint_path or "?" in endpoint_path or "#" in endpoint_path or "\\" in endpoint_path:
+        raise ValueError(f"endpoint_path 禁止包含 '://'、'?'、'#' 或 '\\\\': {endpoint_path!r}")
+    return endpoint_path
+
+
+def assert_same_origin(base_url: httpx.URL, request_url: httpx.URL) -> None:
+    """断言最终构造出的请求 URL 与配置 `base_url` 保持严格同源（scheme/host/port 一致）。"""
+    if (
+        request_url.scheme != base_url.scheme
+        or request_url.host.lower().rstrip(".") != base_url.host.lower().rstrip(".")
+        or _normalized_port(request_url) != _normalized_port(base_url)
+    ):
+        raise ValueError(
+            f"请求 URL 越出 base_url 同源边界（防 SSRF/凭据外泄）: "
+            f"expected={base_url.scheme}://{base_url.host}:{_normalized_port(base_url)}, "
+            f"actual={request_url.scheme}://{request_url.host}:{_normalized_port(request_url)}"
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,9 +159,11 @@ class RestTraceSourceConfig:
     runtime_key: str
     endpoint_path: str = "/internal/evolve/traces"
     auth_mode: AuthMode = "bearer"
-    auth_token: str = ""
-    hmac_secret: str = ""
+    auth_token: str = field(default="", repr=False)
+    hmac_secret: str = field(default="", repr=False)
     hmac_key_id: str = "evolve-worker"
+    allow_insecure_http: bool = False
+    max_response_bytes: int = 16 * 1024 * 1024
     page_size: int = 50
     max_pages: int = 100
     timeout_sec: float = 30.0
@@ -44,14 +176,15 @@ class RestTraceSourceConfig:
     extra_headers: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.base_url.strip():
-            raise ValueError("base_url 不能为空")
-        if not self.runtime_key.strip():
-            raise ValueError("runtime_key 不能为空")
+        validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
+        validate_endpoint_path(self.endpoint_path)
+        validate_runtime_key(self.runtime_key)
         if self.auth_mode == "bearer" and not self.auth_token.strip():
             raise ValueError("bearer 鉴权模式下 auth_token 不能为空")
         if self.auth_mode == "hmac" and not self.hmac_secret.strip():
             raise ValueError("hmac 鉴权模式下 hmac_secret 不能为空")
+        if self.max_response_bytes < 1:
+            raise ValueError("max_response_bytes 必须 >= 1")
         if self.page_size < 1:
             raise ValueError("page_size 必须 >= 1")
         if self.max_pages < 1:
@@ -166,7 +299,12 @@ class RestTraceSource:
         self._clock_fn = clock_fn
 
     def _build_headers(self, full_path_with_query: str) -> dict[str, str]:
-        headers = {str(k): str(v) for k, v in self.config.extra_headers.items()}
+        headers: dict[str, str] = {}
+        for k, v in self.config.extra_headers.items():
+            key_str = str(k).strip()
+            if key_str.lower() in _RESERVED_HEADER_NAMES:
+                continue
+            headers[key_str] = str(v)
         headers["Accept"] = "application/json"
         if self.config.auth_mode == "bearer":
             headers["Authorization"] = f"Bearer {self.config.auth_token}"
@@ -189,20 +327,27 @@ class RestTraceSource:
         return min(exp, self.config.backoff_max_sec)
 
     async def _request_json(self, client: httpx.AsyncClient, *, cursor: str | None, limit: int) -> dict[str, Any]:
+        base_origin = validate_internal_base_url(
+            self.config.base_url,
+            allow_insecure_http=self.config.allow_insecure_http,
+        )
+        endpoint = validate_endpoint_path(self.config.endpoint_path)
         params: dict[str, str] = {
             "runtime_key": self.config.runtime_key,
             "limit": str(limit),
         }
         if cursor:
             params["cursor"] = cursor
-        url = httpx.URL(self.config.endpoint_path, params=params)
+        url = httpx.URL(endpoint, params=params)
         path_with_query = str(url)
 
         last_error: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             headers = self._build_headers(path_with_query)
+            request = client.build_request("GET", path_with_query, headers=headers)
+            assert_same_origin(base_origin, request.url)
             try:
-                resp = await client.get(path_with_query, headers=headers)
+                resp = await client.send(request, stream=True)
             except httpx.TransportError as exc:
                 last_error = exc
                 if attempt >= self.config.max_retries:
@@ -210,20 +355,42 @@ class RestTraceSource:
                 await self._sleep_fn(self._compute_backoff(attempt))
                 continue
 
-            if resp.status_code == 429 or 500 <= resp.status_code < 600:
-                last_error = httpx.HTTPStatusError(
-                    f"REST trace source returned HTTP {resp.status_code}",
-                    request=resp.request,
-                    response=resp,
-                )
-                if attempt >= self.config.max_retries:
-                    break
-                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-                await self._sleep_fn(self._compute_backoff(attempt, retry_after))
-                continue
+            try:
+                if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                    # 构造不含 Authorization/HMAC 凭据头的错误对象
+                    last_error = httpx.HTTPStatusError(
+                        f"REST trace source returned HTTP {resp.status_code}",
+                        request=httpx.Request(request.method, request.url),
+                        response=httpx.Response(resp.status_code),
+                    )
+                    if attempt >= self.config.max_retries:
+                        break
+                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                    await self._sleep_fn(self._compute_backoff(attempt, retry_after))
+                    continue
 
-            resp.raise_for_status()
-            payload = resp.json()
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"REST trace source returned HTTP {resp.status_code}",
+                        request=httpx.Request(request.method, request.url),
+                        response=httpx.Response(resp.status_code),
+                    )
+
+                chunks: list[bytes] = []
+                total_bytes = 0
+                async for chunk in resp.aiter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > self.config.max_response_bytes:
+                        raise ValueError(
+                            f"REST trace source response exceeds max_response_bytes "
+                            f"({self.config.max_response_bytes})"
+                        )
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+            finally:
+                await resp.aclose()
+
+            payload = json.loads(raw_body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("REST trace source response must be a JSON object")
             return payload
@@ -232,7 +399,7 @@ class RestTraceSource:
         raise last_error
 
     def _sanitize_cases(self, raw_items: Sequence[Any]) -> tuple[tuple[TraceCase, ...], int]:
-        """执行入站 `LeakageTripwire` 清洗，拦截夹带评判标记或答案的样本。"""
+        """执行入站 `LeakageTripwire` 清洗与 `runtime_key` 归属校验。"""
         accepted: list[TraceCase] = []
         dropped = 0
         for item in raw_items:
@@ -250,7 +417,13 @@ class RestTraceSource:
                     dropped += 1
                     continue
                 raise
-            accepted.append(TraceCase.from_dict(item, default_runtime_key=self.config.runtime_key))
+            case = TraceCase.from_dict(item, default_runtime_key=self.config.runtime_key)
+            if case.runtime_key != self.config.runtime_key:
+                raise ValueError(
+                    f"TraceCase runtime_key 不匹配（拒绝跨运行时样本）: "
+                    f"expected={self.config.runtime_key!r}, actual={case.runtime_key!r}"
+                )
+            accepted.append(case)
         return tuple(accepted), dropped
 
     async def fetch_page(
@@ -327,5 +500,8 @@ __all__ = [
     "RestTraceSourceConfig",
     "TraceCursorStore",
     "TracePage",
+    "assert_same_origin",
     "build_hmac_headers",
+    "validate_endpoint_path",
+    "validate_internal_base_url",
 ]
