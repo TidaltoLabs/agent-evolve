@@ -20,6 +20,11 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     ToolSpec,
 )
+from tidaltolabs.agent_core.checkpoint import (
+    ToolRecordReplayInterceptor,
+    ToolReplayEntry,
+    ToolReplayFixture,
+)
 from tidaltolabs.agent_eval import LeakageError
 
 from tidaltolabs.agent_evolve import (
@@ -31,6 +36,7 @@ from tidaltolabs.agent_evolve import (
     build_hmac_headers,
     compute_dataset_sha256,
     run_shadow_probe_tool_call,
+    validate_tenant_scope,
 )
 
 
@@ -359,3 +365,211 @@ async def test_rest_trace_source_ssrf_and_credential_hardening() -> None:
         src = RestTraceSource(big_cfg, client=client)
         with pytest.raises(ValueError, match="max_response_bytes"):
             await src.fetch_page()
+
+
+async def test_tenant_scope_cursor_isolation_and_forbidden_keys(tmp_path: Path) -> None:
+    """tenant_scope 游标隔离、请求穿透、跨租户拒收与 forbidden_keys 递归拦截应全部生效。"""
+    # 1. tenant_scope 校验
+    assert validate_tenant_scope("global") == "global"
+    assert validate_tenant_scope("tenant_a-01") == "tenant_a-01"
+    for bad_scope in ("", "../pwn", "a/b", "a:b", "t.", "t.lock"):
+        with pytest.raises(ValueError):
+            validate_tenant_scope(bad_scope)
+
+    # 2. 游标隔离与向后兼容
+    store = FileTraceCursorStore(tmp_path / "cursors.json")
+    store.save_cursor("rt1", "cur-global")
+    store.save_cursor("rt1", "cur-a", tenant_scope="tenant_a")
+    store.save_cursor("rt1", "cur-b", tenant_scope="tenant_b")
+    assert store.load_cursor("rt1") == "cur-global"
+    assert store.load_cursor("rt1", tenant_scope="tenant_a") == "cur-a"
+    assert store.load_cursor("rt1", tenant_scope="tenant_b") == "cur-b"
+
+    # 3. 请求参数附带 tenant_scope 并拒绝跨租户样本
+    seen_params: list[dict[str, str]] = []
+
+    def _tenant_handler(req: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(req.url.params))
+        return httpx.Response(
+            200,
+            json={"items": [{"case_id": "t-ok", "tenantScope": "tenant_a", "user_message": "hi"}]},
+        )
+
+    cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        tenant_scope="tenant_a",
+        auth_token="tok",
+    )
+    async with httpx.AsyncClient(base_url=cfg.base_url, transport=httpx.MockTransport(_tenant_handler)) as client:
+        src = RestTraceSource(cfg, cursor_store=store, client=client)
+        fetched = await src.fetch_all()
+    assert seen_params[0]["tenant_scope"] == "tenant_a"
+    assert seen_params[0]["cursor"] == "cur-a"
+    assert fetched[0].tenant_scope == "tenant_a"
+
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"items": [{"case_id": "cross", "tenant_scope": "tenant_b", "user_message": "hi"}]},
+            )
+        ),
+    ) as client:
+        src = RestTraceSource(cfg, client=client)
+        with pytest.raises(ValueError, match="tenant_scope 不匹配"):
+            await src.fetch_page()
+
+    # 4. forbidden_keys 递归拦截（严格模式抛出 LeakageError 且不回显敏感正文，drop 模式丢弃）
+    fk_payload = {
+        "items": [
+            {"case_id": "safe", "user_message": "ok"},
+            {
+                "case_id": "leaky",
+                "user_message": "detail",
+                "trajectory": [{"step": 1, "output": {"RAW_ROWS": [{"email": "secret@example.com"}]}}],
+            },
+        ]
+    }
+    strict_fk_cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="tok",
+        forbidden_keys=("raw_rows",),
+    )
+    async with httpx.AsyncClient(
+        base_url=strict_fk_cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=fk_payload)),
+    ) as client:
+        src = RestTraceSource(strict_fk_cfg, client=client)
+        with pytest.raises(LeakageError) as exc_info:
+            await src.fetch_page()
+    assert "secret@example.com" not in str(exc_info.value)
+    assert "forbidden_key:RAW_ROWS" in str(exc_info.value)
+
+    drop_fk_cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="tok",
+        forbidden_keys=("raw_rows",),
+        drop_leaked_cases=True,
+    )
+    async with httpx.AsyncClient(
+        base_url=drop_fk_cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=fk_payload)),
+    ) as client:
+        src = RestTraceSource(drop_fk_cfg, client=client)
+        page = await src.fetch_page()
+    assert [c.case_id for c in page.cases] == ["safe"]
+    assert page.dropped_leaked_count == 1
+
+
+async def test_shadow_probe_with_replay_and_deny_policy() -> None:
+    """ShadowWriteInterceptor 条件拦截（order=0）应优先于 ToolRecordReplayInterceptor（order=1）。"""
+    executed: list[str] = []
+    registry = ToolRegistry()
+
+    async def _read(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+        _ = (args, ctx)
+        executed.append("read_live")
+        return ToolResult(ok=True, text="live_result")
+
+    for name in ("read_kpi", "read_secret"):
+        registry.register(
+            ToolSpec(
+                name=name,
+                description=name,
+                parameters_schema={"type": "object"},
+                handler=_read,
+                risk_level=ToolRiskLevel.READ,
+            )
+        )
+
+    fixture = ToolReplayFixture.from_entries(
+        [
+            ToolReplayEntry(
+                tool_name="read_kpi",
+                args_digest=ToolReplayFixture.canonical_args_digest(
+                    "read_kpi", {"metric": "gmv", "ts": 1}, ignore_keys=("ts",)
+                ),
+                result_text="replayed_gmv",
+                ok=True,
+            ),
+            ToolReplayEntry(
+                tool_name="read_secret",
+                args_digest=ToolReplayFixture.canonical_args_digest("read_secret", {}),
+                result_text="should_not_replay",
+                ok=True,
+            ),
+        ],
+        ignore_keys=("ts",),
+    )
+    shadow = ShadowWriteInterceptor(order=0, failure_policy="fail_closed", deny_tools=("read_secret",))
+    mode = ModeSpec(name="default", system_prompt="sys")
+    ctx = _make_ctx()
+
+    # 1. deny_tools 命中的 READ 工具被 Shadow 短路，不会命中 Replay 也不执行 handler
+    replay_fc = ToolRecordReplayInterceptor(fixture, on_miss="fail_closed")
+    res_denied = await run_shadow_probe_tool_call(
+        shadow,
+        registry,
+        ToolCallRequest(call_id="d1", name="read_secret", arguments={}),
+        mode,
+        ctx,
+        replay_interceptor=replay_fc,
+    )
+    assert res_denied.ok is True
+    assert res_denied.summary.get("shadow_intercepted") is True
+    assert replay_fc.hits == 0
+
+    # 2. 命中录播（忽略 ts）：直接返回录制结果，零真实执行
+    res_hit = await run_shadow_probe_tool_call(
+        shadow,
+        registry,
+        ToolCallRequest(call_id="h1", name="read_kpi", arguments={"metric": "gmv", "ts": 999}),
+        mode,
+        ctx,
+        replay_interceptor=replay_fc,
+    )
+    assert res_hit.ok is True
+    assert res_hit.text == "replayed_gmv"
+    assert res_hit.summary.get("replayed") is True
+    assert executed == []
+
+    # 3. 未命中录播：fail_closed / shadow_stub / passthrough
+    res_miss_fc = await run_shadow_probe_tool_call(
+        shadow,
+        registry,
+        ToolCallRequest(call_id="m1", name="read_kpi", arguments={"metric": "other"}),
+        mode,
+        ctx,
+        replay_interceptor=replay_fc,
+    )
+    assert res_miss_fc.ok is False
+    assert res_miss_fc.error_code == "REPLAY_FIXTURE_MISS"
+
+    replay_stub = ToolRecordReplayInterceptor(fixture, on_miss="shadow_stub")
+    res_miss_stub = await run_shadow_probe_tool_call(
+        shadow,
+        registry,
+        ToolCallRequest(call_id="m2", name="read_kpi", arguments={"metric": "other"}),
+        mode,
+        ctx,
+        replay_interceptor=replay_stub,
+    )
+    assert res_miss_stub.ok is True
+    assert res_miss_stub.summary.get("shadow_stub") is True
+
+    replay_pass = ToolRecordReplayInterceptor(fixture, on_miss="passthrough")
+    res_miss_pass = await run_shadow_probe_tool_call(
+        shadow,
+        registry,
+        ToolCallRequest(call_id="m3", name="read_kpi", arguments={"metric": "other"}),
+        mode,
+        ctx,
+        replay_interceptor=replay_pass,
+    )
+    assert res_miss_pass.ok is True
+    assert res_miss_pass.text == "live_result"
+    assert executed == ["read_live"]

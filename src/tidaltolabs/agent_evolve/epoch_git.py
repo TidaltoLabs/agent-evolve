@@ -23,6 +23,8 @@ from tidaltolabs.agent_core.checkpoint import (
     validate_runtime_key,
 )
 
+from tidaltolabs.agent_evolve.target import validate_tenant_scope
+
 # 严格对齐 agent-core / agent-runtime 安全标识符规范（移除 ':'，禁控制字符、末尾 '.' 与 '.lock'）
 _SAFE_EPOCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FORBIDDEN_PATCH_LINE_RE = re.compile(
@@ -117,11 +119,13 @@ class EpochState:
     app_base_commit: str
     initial_commit: str
     created_at: str
+    tenant_scope: str = "global"
 
     def to_dict(self) -> dict[str, str]:
         """导出为可 JSON 序列化的字典。"""
         return {
             "runtime_key": self.runtime_key,
+            "tenant_scope": self.tenant_scope,
             "epoch_id": self.epoch_id,
             "app_version": self.app_version,
             "app_base_commit": self.app_base_commit,
@@ -131,9 +135,10 @@ class EpochState:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EpochState:
-        """从字典反序列化世代状态并严格校验 runtime_key 与 epoch_id。"""
+        """从字典反序列化世代状态并严格校验 runtime_key、tenant_scope 与 epoch_id。"""
         return cls(
             runtime_key=validate_runtime_key(str(data["runtime_key"])),
+            tenant_scope=validate_tenant_scope(str(data.get("tenant_scope", "global"))),
             epoch_id=_validate_epoch_id(str(data["epoch_id"])),
             app_version=str(data["app_version"]),
             app_base_commit=str(data["app_base_commit"]),
@@ -179,16 +184,24 @@ class EpochGitWorkspace:
         root_dir: str | Path,
         runtime_key: str,
         *,
+        tenant_scope: str = "global",
         git_user_name: str = _DEFAULT_GIT_USER_NAME,
         git_user_email: str = _DEFAULT_GIT_USER_EMAIL,
     ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.runtime_key = validate_runtime_key(runtime_key)
+        self.tenant_scope = validate_tenant_scope(tenant_scope)
         self.git_user_name = git_user_name.strip() or _DEFAULT_GIT_USER_NAME
         self.git_user_email = git_user_email.strip() or _DEFAULT_GIT_USER_EMAIL
-        self.repo_dir = self.root_dir / "epoch_git" / self.runtime_key
-        self.archives_dir = self.root_dir / "archives" / self.runtime_key
-        self.persistent_dir = self.root_dir / "persistent" / self.runtime_key
+        # global 保持既有路径布局兼容；非 global 隔离于 tenants/<tenant_scope>/ 子树防碰撞
+        self.scope_root = (
+            self.root_dir
+            if self.tenant_scope == "global"
+            else (self.root_dir / "tenants" / self.tenant_scope)
+        )
+        self.repo_dir = self.scope_root / "epoch_git" / self.runtime_key
+        self.archives_dir = self.scope_root / "archives" / self.runtime_key
+        self.persistent_dir = self.scope_root / "persistent" / self.runtime_key
         self._state_file = self.repo_dir / ".epoch_state.json"
 
     def preflight(self) -> str:
@@ -227,8 +240,12 @@ class EpochGitWorkspace:
         return int(proc.stdout.strip())
 
     def _ensure_repo_dir_confined(self) -> Path:
-        """断言工作 Git 目录未通过软链逃逸 `root_dir/epoch_git` 边界。"""
-        epoch_git_parent = self.root_dir / "epoch_git"
+        """断言工作 Git 目录未通过软链逃逸 `scope_root/epoch_git` 边界。"""
+        if self.tenant_scope != "global":
+            tenants_dir = self.root_dir / "tenants"
+            if tenants_dir.is_symlink() or self.scope_root.is_symlink():
+                raise ValueError(f"tenants 目录严禁为符号链接: {self.scope_root}")
+        epoch_git_parent = self.scope_root / "epoch_git"
         if epoch_git_parent.is_symlink():
             raise ValueError(f"epoch_git 目录严禁为符号链接: {epoch_git_parent}")
         if self.repo_dir.is_symlink():
@@ -246,7 +263,10 @@ class EpochGitWorkspace:
     def _archive_current_repo(self, state: EpochState) -> Path:
         """将旧世代完整工作 Git 原子打包归档至 `archives/<runtime_key>/<old_epoch>/workspace.tar.gz`。"""
         clean_epoch_id = _validate_epoch_id(state.epoch_id)
-        if self.archives_dir.is_symlink() or (self.root_dir / "archives").is_symlink():
+        if self.tenant_scope != "global":
+            if (self.root_dir / "tenants").is_symlink() or self.scope_root.is_symlink():
+                raise ValueError(f"tenants 目录严禁为符号链接: {self.scope_root}")
+        if self.archives_dir.is_symlink() or (self.scope_root / "archives").is_symlink():
             raise ValueError(f"archives_dir 严禁为符号链接: {self.archives_dir}")
         self.archives_dir.mkdir(parents=True, exist_ok=True)
         archives_root = self.archives_dir.resolve()
@@ -325,6 +345,7 @@ class EpochGitWorkspace:
     ) -> None:
         manifest: dict[str, Any] = {
             "runtime_key": self.runtime_key,
+            "tenant_scope": self.tenant_scope,
             "epoch_id": epoch_id,
             "app_version": app_version,
             "app_base_commit": app_base_commit,
@@ -388,6 +409,7 @@ class EpochGitWorkspace:
             else:
                 legacy_state = EpochState(
                     runtime_key=self.runtime_key,
+                    tenant_scope=self.tenant_scope,
                     epoch_id="unknown-legacy",
                     app_version="unknown",
                     app_base_commit="unknown",
@@ -424,6 +446,7 @@ class EpochGitWorkspace:
         initial_commit = _run_git(["rev-parse", "HEAD"], cwd=self.repo_dir).stdout.strip()
         state = EpochState(
             runtime_key=self.runtime_key,
+            tenant_scope=self.tenant_scope,
             epoch_id=epoch_id,
             app_version=clean_version,
             app_base_commit=clean_commit,

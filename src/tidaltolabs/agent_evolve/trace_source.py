@@ -15,9 +15,9 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
-from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, LeakageError, LeakageTripwire
+from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, LeakageError, LeakageFinding, LeakageTripwire
 
-from tidaltolabs.agent_evolve.target import TraceCase
+from tidaltolabs.agent_evolve.target import TraceCase, validate_tenant_scope
 
 AuthMode = Literal["bearer", "hmac"]
 SleepFn = Callable[[float], Awaitable[None]]
@@ -157,6 +157,7 @@ class RestTraceSourceConfig:
 
     base_url: str
     runtime_key: str
+    tenant_scope: str = "global"
     endpoint_path: str = "/internal/evolve/traces"
     auth_mode: AuthMode = "bearer"
     auth_token: str = field(default="", repr=False)
@@ -171,6 +172,7 @@ class RestTraceSourceConfig:
     backoff_base_sec: float = 0.25
     backoff_max_sec: float = 8.0
     extra_verdict_markers: tuple[str, ...] = ()
+    forbidden_keys: tuple[str, ...] = ()
     ignore_fields: tuple[str, ...] = ()
     drop_leaked_cases: bool = False
     extra_headers: Mapping[str, str] = field(default_factory=dict)
@@ -179,6 +181,7 @@ class RestTraceSourceConfig:
         validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
         validate_endpoint_path(self.endpoint_path)
         validate_runtime_key(self.runtime_key)
+        validate_tenant_scope(self.tenant_scope)
         if self.auth_mode == "bearer" and not self.auth_token.strip():
             raise ValueError("bearer 鉴权模式下 auth_token 不能为空")
         if self.auth_mode == "hmac" and not self.hmac_secret.strip():
@@ -203,23 +206,67 @@ class TracePage:
     dropped_leaked_count: int = 0
 
 
+def _cursor_storage_key(runtime_key: str, tenant_scope: str) -> str:
+    """构造游标存储键：`global` 沿用旧格式 `runtime_key`，非 `global` 使用无碰撞复合键。"""
+    clean_scope = validate_tenant_scope(tenant_scope)
+    if clean_scope == "global":
+        return runtime_key
+    return f"{runtime_key}::{clean_scope}"
+
+
+def _scan_forbidden_keys(
+    value: Any,
+    forbidden: frozenset[str],
+    *,
+    location: str,
+    field_path: str = "$",
+) -> list[LeakageFinding]:
+    """递归扫描对象键名，拦截命中 `forbidden_keys` 的敏感明细行字段（绝不回显正文）。"""
+    findings: list[LeakageFinding] = []
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key_str = str(raw_key)
+            child_path = f"{field_path}.{key_str}"
+            if key_str.strip().lower() in forbidden:
+                val_len = len(str(child)) if child is not None else 0
+                findings.append(
+                    LeakageFinding(
+                        kind="marker",
+                        location=location,
+                        marker=f"forbidden_key:{key_str}",
+                        field_path=child_path,
+                        value_len=val_len,
+                    )
+                )
+            else:
+                findings.extend(
+                    _scan_forbidden_keys(child, forbidden, location=location, field_path=child_path)
+                )
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for idx, elem in enumerate(value):
+            findings.extend(
+                _scan_forbidden_keys(elem, forbidden, location=location, field_path=f"{field_path}[{idx}]")
+            )
+    return findings
+
+
 @runtime_checkable
 class TraceCursorStore(Protocol):
     """游标断点续拉持久化窄端口。"""
 
-    def load_cursor(self, runtime_key: str) -> str | None: ...
+    def load_cursor(self, runtime_key: str, *, tenant_scope: str = "global") -> str | None: ...
 
-    def save_cursor(self, runtime_key: str, cursor: str | None) -> None: ...
+    def save_cursor(self, runtime_key: str, cursor: str | None, *, tenant_scope: str = "global") -> None: ...
 
 
 class FileTraceCursorStore:
-    """基于本地 JSON 文件的游标持久化存储。"""
+    """基于本地 JSON 文件的游标持久化存储（支持 `(runtime_key, tenant_scope)` 隔离）。"""
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
 
-    def load_cursor(self, runtime_key: str) -> str | None:
-        """读取指定 runtime_key 的上次拉取游标。"""
+    def load_cursor(self, runtime_key: str, *, tenant_scope: str = "global") -> str | None:
+        """读取指定 `(runtime_key, tenant_scope)` 的上次拉取游标。"""
         if not self._path.is_file():
             return None
         try:
@@ -228,11 +275,13 @@ class FileTraceCursorStore:
             return None
         if not isinstance(raw, Mapping):
             return None
-        value = raw.get(runtime_key)
+        key = _cursor_storage_key(runtime_key, tenant_scope)
+        value = raw.get(key)
         return str(value) if isinstance(value, str) and value else None
 
-    def save_cursor(self, runtime_key: str, cursor: str | None) -> None:
-        """原子更新指定 runtime_key 的拉取游标。"""
+    def save_cursor(self, runtime_key: str, cursor: str | None, *, tenant_scope: str = "global") -> None:
+        """原子更新指定 `(runtime_key, tenant_scope)` 的拉取游标。"""
+        key = _cursor_storage_key(runtime_key, tenant_scope)
         data: dict[str, str | None] = {}
         if self._path.is_file():
             try:
@@ -241,7 +290,7 @@ class FileTraceCursorStore:
                     data = {str(k): (str(v) if isinstance(v, str) else None) for k, v in loaded.items()}
             except (OSError, ValueError):
                 data = {}
-        data[runtime_key] = cursor
+        data[key] = cursor
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8")
@@ -334,6 +383,7 @@ class RestTraceSource:
         endpoint = validate_endpoint_path(self.config.endpoint_path)
         params: dict[str, str] = {
             "runtime_key": self.config.runtime_key,
+            "tenant_scope": self.config.tenant_scope,
             "limit": str(limit),
         }
         if cursor:
@@ -399,9 +449,10 @@ class RestTraceSource:
         raise last_error
 
     def _sanitize_cases(self, raw_items: Sequence[Any]) -> tuple[tuple[TraceCase, ...], int]:
-        """执行入站 `LeakageTripwire` 清洗与 `runtime_key` 归属校验。"""
+        """执行入站 `LeakageTripwire`、`forbidden_keys` 敏感键拦截与运行时/租户归属校验。"""
         accepted: list[TraceCase] = []
         dropped = 0
+        forbidden = frozenset(k.strip().lower() for k in self.config.forbidden_keys if k and k.strip())
         for item in raw_items:
             if not isinstance(item, Mapping):
                 continue
@@ -412,16 +463,33 @@ class RestTraceSource:
                     ignore_fields=self.config.ignore_fields,
                     base_markers=DEFAULT_VERDICT_MARKERS,
                 )
+                if forbidden:
+                    case_loc = str(item.get("case_id") or item.get("caseId") or "unknown_case")
+                    key_findings = _scan_forbidden_keys(item, forbidden, location=f"trace:{case_loc}")
+                    if key_findings:
+                        raise LeakageError(
+                            key_findings,
+                            message=f"检测到 {len(key_findings)} 处禁止传入的敏感明细键名（正文已脱敏）：",
+                        )
             except LeakageError:
                 if self.config.drop_leaked_cases:
                     dropped += 1
                     continue
                 raise
-            case = TraceCase.from_dict(item, default_runtime_key=self.config.runtime_key)
+            case = TraceCase.from_dict(
+                item,
+                default_runtime_key=self.config.runtime_key,
+                default_tenant_scope=self.config.tenant_scope,
+            )
             if case.runtime_key != self.config.runtime_key:
                 raise ValueError(
                     f"TraceCase runtime_key 不匹配（拒绝跨运行时样本）: "
                     f"expected={self.config.runtime_key!r}, actual={case.runtime_key!r}"
+                )
+            if case.tenant_scope != self.config.tenant_scope:
+                raise ValueError(
+                    f"TraceCase tenant_scope 不匹配（拒绝跨租户样本）: "
+                    f"expected={self.config.tenant_scope!r}, actual={case.tenant_scope!r}"
                 )
             accepted.append(case)
         return tuple(accepted), dropped
@@ -470,7 +538,10 @@ class RestTraceSource:
         """按游标分页拉取全部可用 Trace（支持断点续拉与单次上限控制）。"""
         current_cursor = cursor
         if current_cursor is None and self._cursor_store is not None:
-            current_cursor = self._cursor_store.load_cursor(self.config.runtime_key)
+            current_cursor = self._cursor_store.load_cursor(
+                self.config.runtime_key,
+                tenant_scope=self.config.tenant_scope,
+            )
 
         collected: list[TraceCase] = []
         seen_cursors: set[str] = set()
@@ -487,7 +558,11 @@ class RestTraceSource:
                 seen_cursors.add(page.next_cursor)
             current_cursor = page.next_cursor
             if persist_cursor and self._cursor_store is not None and current_cursor is not None:
-                self._cursor_store.save_cursor(self.config.runtime_key, current_cursor)
+                self._cursor_store.save_cursor(
+                    self.config.runtime_key,
+                    current_cursor,
+                    tenant_scope=self.config.tenant_scope,
+                )
             if not page.has_more or not current_cursor:
                 break
         return collected

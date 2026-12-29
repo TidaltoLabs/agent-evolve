@@ -10,6 +10,12 @@ from tidaltolabs.agent_evolve.archive import (
     CheckpointArchiveError,
     CheckpointArchiver,
 )
+from tidaltolabs.agent_evolve.control_plane import (
+    ControlPlaneClientConfig,
+    RestCheckpointPublisher,
+    RestReviewFeedbackSyncer,
+    ReviewSyncResult,
+)
 from tidaltolabs.agent_evolve.engine import (
     EvolveConfig,
     EvolveDecision,
@@ -43,6 +49,7 @@ from tidaltolabs.agent_evolve.target import (
     TraceCase,
     compute_dataset_sha256,
     run_shadow_probe_tool_call,
+    validate_tenant_scope,
 )
 from tidaltolabs.agent_evolve.trace_source import (
     AuthMode,
@@ -73,6 +80,7 @@ __all__ = [
     "CheckpointArchiveError",
     "CheckpointArchiver",
     "CheckpointCommitResult",
+    "ControlPlaneClientConfig",
     "EpochGitWorkspace",
     "EpochResetResult",
     "EpochState",
@@ -98,9 +106,12 @@ __all__ = [
     "REQUIRED_ARCHIVE_DIRS",
     "REQUIRED_ARCHIVE_FILES",
     "REQUIRED_ARCHIVE_TOP_LEVEL",
+    "RestCheckpointPublisher",
+    "RestReviewFeedbackSyncer",
     "RestStageReporter",
     "RestTraceSource",
     "RestTraceSourceConfig",
+    "ReviewSyncResult",
     "StageReporter",
     "ThreeSetEvaluation",
     "ToolContractSummary",
@@ -113,4 +124,5 @@ __all__ = [
     "compute_dataset_sha256",
     "make_experience_entry",
     "run_shadow_probe_tool_call",
+    "validate_tenant_scope",
 ]

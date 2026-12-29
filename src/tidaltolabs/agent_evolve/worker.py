@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,11 +17,14 @@ import httpx
 from tidaltolabs.agent_core.checkpoint import validate_checkpoint_id, validate_runtime_key
 from tidaltolabs.agent_llm import BudgetExceededError, EvolveBudgetGuard
 
+from tidaltolabs.agent_evolve.control_plane import RestCheckpointPublisher, RestReviewFeedbackSyncer
 from tidaltolabs.agent_evolve.engine import EvolveEngine, EvolveResult
 from tidaltolabs.agent_evolve.epoch_git import EpochGitWorkspace
-from tidaltolabs.agent_evolve.target import TraceCase
+from tidaltolabs.agent_evolve.target import TraceCase, compute_dataset_sha256, validate_tenant_scope
 from tidaltolabs.agent_evolve.trace_source import (
+    AuthMode,
     assert_same_origin,
+    build_hmac_headers,
     validate_endpoint_path,
     validate_internal_base_url,
 )
@@ -44,11 +49,27 @@ def _utc_now_iso() -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class EvolveStageEvent:
-    """后台演进任务单次阶段上报事件。"""
+    """后台演进任务单次阶段上报事件（完整对齐 `WorkerRunEventBody` 与扩展遥测字段）。"""
 
     evolve_run_id: str
     runtime_key: str
     stage: EvolveStage
+    tenant_scope: str = "global"
+    app_version: str | None = None
+    app_base_commit: str | None = None
+    dataset_sha256: str | None = None
+    base_checkpoint_id: str | None = None
+    result_checkpoint_id: str | None = None
+    diag_score: float | None = None
+    regression_score: float | None = None
+    holdout_score: float | None = None
+    tool_error_rate: float | None = None
+    avg_steps: float | None = None
+    prompt_chars: int | None = None
+    overfit_suspected: bool | None = None
+    archive_uri: str | None = None
+    archive_sha256: str | None = None
+    eval_summary: dict[str, Any] | None = None
     tokens_used: int = 0
     cost_usd: float = 0.0
     calls_used: int = 0
@@ -62,6 +83,22 @@ class EvolveStageEvent:
         return {
             "evolve_run_id": self.evolve_run_id,
             "runtime_key": self.runtime_key,
+            "tenant_scope": self.tenant_scope,
+            "app_version": self.app_version,
+            "app_base_commit": self.app_base_commit,
+            "dataset_sha256": self.dataset_sha256,
+            "base_checkpoint_id": self.base_checkpoint_id,
+            "result_checkpoint_id": self.result_checkpoint_id,
+            "diag_score": self.diag_score,
+            "regression_score": self.regression_score,
+            "holdout_score": self.holdout_score,
+            "tool_error_rate": self.tool_error_rate,
+            "avg_steps": self.avg_steps,
+            "prompt_chars": self.prompt_chars,
+            "overfit_suspected": self.overfit_suspected,
+            "archive_uri": self.archive_uri,
+            "archive_sha256": self.archive_sha256,
+            "eval_summary": dict(self.eval_summary) if self.eval_summary is not None else None,
             "stage": self.stage,
             "tokens_used": self.tokens_used,
             "cost_usd": self.cost_usd,
@@ -89,61 +126,117 @@ class WorkerRunOutcome:
 
 
 class RestStageReporter:
-    """通过受 Bearer 鉴权的内部 REST 端点上报演进阶段。"""
+    """通过受 Bearer 或 HMAC 鉴权的内部 REST 端点上报演进阶段（强制 SSRF/同源校验）。"""
 
     def __init__(
         self,
         *,
         base_url: str,
-        auth_token: str,
+        auth_token: str = "",
+        auth_mode: AuthMode = "bearer",
+        hmac_secret: str | None = None,
+        hmac_key_id: str | None = None,
         endpoint_path: str = "/internal/evolve/runs",
         allow_insecure_http: bool = False,
         timeout_sec: float = 10.0,
         client: httpx.AsyncClient | None = None,
+        clock_fn: Callable[[], float] = time.time,
     ) -> None:
         self._base_origin = validate_internal_base_url(base_url, allow_insecure_http=allow_insecure_http)
         self.base_url = base_url
+        self.auth_mode: AuthMode = auth_mode
         self.auth_token = auth_token
+        self.hmac_secret = hmac_secret
+        self.hmac_key_id = hmac_key_id or "evolve-worker"
         self.endpoint_path = validate_endpoint_path(endpoint_path)
         self.allow_insecure_http = allow_insecure_http
         self.timeout_sec = timeout_sec
         self._client = client
+        self._clock_fn = clock_fn
+        if self.auth_mode == "bearer" and not self.auth_token.strip():
+            raise ValueError("bearer 鉴权模式下 auth_token 不能为空")
+        if self.auth_mode == "hmac" and not (self.hmac_secret or "").strip():
+            raise ValueError("hmac 鉴权模式下 hmac_secret 不能为空")
 
     def __repr__(self) -> str:
         return (
             f"RestStageReporter(base_url={self.base_url!r}, "
-            f"endpoint_path={self.endpoint_path!r}, allow_insecure_http={self.allow_insecure_http!r})"
+            f"auth_mode={self.auth_mode!r}, endpoint_path={self.endpoint_path!r}, "
+            f"allow_insecure_http={self.allow_insecure_http!r})"
         )
 
-    async def __call__(self, event: EvolveStageEvent) -> None:
-        headers = {
-            "Authorization": f"Bearer {self.auth_token}",
+    def _build_headers(self, endpoint: str, body: bytes) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        if self._client is not None:
-            req = self._client.build_request("POST", self.endpoint_path, json=event.to_dict(), headers=headers)
-            assert_same_origin(self._base_origin, req.url)
-            resp = await self._client.send(req)
-            resp.raise_for_status()
-            return
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_sec) as client:
-            req = client.build_request("POST", self.endpoint_path, json=event.to_dict(), headers=headers)
+        if self.auth_mode == "bearer":
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        else:
+            assert self.hmac_secret is not None
+            headers.update(
+                build_hmac_headers(
+                    method="POST",
+                    path_with_query=endpoint,
+                    secret=self.hmac_secret,
+                    key_id=self.hmac_key_id,
+                    timestamp=int(self._clock_fn()),
+                    body=body,
+                )
+            )
+        return headers
+
+    async def __call__(self, event: EvolveStageEvent) -> None:
+        endpoint = validate_endpoint_path(self.endpoint_path)
+        # 移除 None 字段以兼容服务端非空默认字段（如 app_version/app_base_commit）校验
+        raw_payload = {k: v for k, v in event.to_dict().items() if v is not None}
+        body = json.dumps(raw_payload, ensure_ascii=False).encode("utf-8")
+        headers = self._build_headers(endpoint, body)
+
+        async def _send(client: httpx.AsyncClient) -> None:
+            req = client.build_request("POST", endpoint, content=body, headers=headers)
             assert_same_origin(self._base_origin, req.url)
             resp = await client.send(req)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"REST stage reporter returned HTTP {resp.status_code}",
+                    request=httpx.Request(req.method, req.url),
+                    response=httpx.Response(resp.status_code),
+                )
+
+        if self._client is not None:
+            await _send(self._client)
+            return
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_sec) as client:
+            await _send(client)
+
+
+def _count_prompt_chars(prompts: Mapping[str, str]) -> int:
+    return sum(len(text) for text in prompts.values())
 
 
 class EvolveWorker:
-    """独立进程后台演进 Worker：驱动 `EvolveEngine`、捕获预算熔断并上报阶段状态。"""
+    """独立进程后台演进 Worker：驱动 `EvolveEngine`、同步审阅回执、注册 Checkpoint 并上报阶段状态。"""
 
     def __init__(
         self,
         engine: EvolveEngine,
         *,
         reporter: StageReporter | None = None,
+        tenant_scope: str | None = None,
+        base_checkpoint_id: str | None = None,
+        checkpoint_publisher: RestCheckpointPublisher | None = None,
+        review_feedback_syncer: RestReviewFeedbackSyncer | None = None,
     ) -> None:
         self.engine = engine
         self._reporter = reporter
+        raw_scope = tenant_scope if tenant_scope is not None else engine.config.tenant_scope
+        self.tenant_scope = validate_tenant_scope(raw_scope)
+        self.base_checkpoint_id = (
+            validate_checkpoint_id(base_checkpoint_id) if base_checkpoint_id is not None else None
+        )
+        self._checkpoint_publisher = checkpoint_publisher
+        self._review_feedback_syncer = review_feedback_syncer
 
     async def _emit(self, events: list[EvolveStageEvent], event: EvolveStageEvent) -> None:
         events.append(event)
@@ -160,10 +253,21 @@ class EvolveWorker:
         checkpoint_id: str,
         cases: Sequence[TraceCase],
         budget_guard: EvolveBudgetGuard | None = None,
+        tenant_scope: str | None = None,
+        base_checkpoint_id: str | None = None,
     ) -> WorkerRunOutcome:
-        """执行单次后台演进任务并保证异常与预算熔断终态可观测。"""
+        """执行单次后台演进任务并完成双向控制面闭环与终态可观测上报。"""
         clean_checkpoint_id = validate_checkpoint_id(checkpoint_id)
+        eff_scope = validate_tenant_scope(tenant_scope if tenant_scope is not None else self.tenant_scope)
+        eff_base_ckpt = (
+            validate_checkpoint_id(base_checkpoint_id)
+            if base_checkpoint_id is not None
+            else self.base_checkpoint_id
+        )
         runtime_key = self.engine.target.runtime_key
+        app_version = self.engine.target.app_version
+        app_base_commit = self.engine.target.app_base_commit
+        dataset_sha = compute_dataset_sha256(cases)
         cfg = self.engine.config
         budget = budget_guard or EvolveBudgetGuard(
             max_tokens=cfg.max_tokens,
@@ -171,22 +275,69 @@ class EvolveWorker:
             max_calls=cfg.max_calls,
         )
         events: list[EvolveStageEvent] = []
+        base_prompt_chars = _count_prompt_chars(self.engine.target.base_bundle.system_prompts)
 
+        common_kwargs: dict[str, Any] = {
+            "evolve_run_id": evolve_run_id,
+            "runtime_key": runtime_key,
+            "tenant_scope": eff_scope,
+            "app_version": app_version,
+            "app_base_commit": app_base_commit,
+            "dataset_sha256": dataset_sha,
+            "base_checkpoint_id": eff_base_ckpt,
+        }
+
+        review_sync_meta: dict[str, Any] | None = None
+        if self._review_feedback_syncer is not None:
+            try:
+                sync_res = await self._review_feedback_syncer.sync()
+                review_sync_meta = {
+                    "fetched": sync_res.fetched_count,
+                    "applied": sync_res.applied_count,
+                    "skipped": sync_res.skipped_count,
+                    "cursor": sync_res.last_cursor,
+                }
+            except Exception as exc:
+                snap = budget.snapshot()
+                await self._emit(
+                    events,
+                    EvolveStageEvent(
+                        **common_kwargs,
+                        stage="failed",
+                        tokens_used=snap.tokens_used,
+                        cost_usd=snap.cost_usd,
+                        calls_used=snap.calls_used,
+                        prompt_chars=base_prompt_chars,
+                        error_message=f"review_feedback_sync failed: {exc}",
+                    ),
+                )
+                return WorkerRunOutcome(
+                    evolve_run_id=evolve_run_id,
+                    final_stage="failed",
+                    result=None,
+                    error_message=f"review_feedback_sync failed: {exc}",
+                    budget_exceeded=False,
+                    events=tuple(events),
+                )
+
+        collecting_meta: dict[str, Any] = {"case_count": len(cases)}
+        if review_sync_meta is not None:
+            collecting_meta["review_sync"] = review_sync_meta
         await self._emit(
             events,
             EvolveStageEvent(
-                evolve_run_id=evolve_run_id,
-                runtime_key=runtime_key,
+                **common_kwargs,
                 stage="collecting",
-                metadata={"case_count": len(cases)},
+                prompt_chars=base_prompt_chars,
+                metadata=collecting_meta,
             ),
         )
         await self._emit(
             events,
             EvolveStageEvent(
-                evolve_run_id=evolve_run_id,
-                runtime_key=runtime_key,
+                **common_kwargs,
                 stage="probing",
+                prompt_chars=base_prompt_chars,
             ),
         )
 
@@ -201,12 +352,12 @@ class EvolveWorker:
             await self._emit(
                 events,
                 EvolveStageEvent(
-                    evolve_run_id=evolve_run_id,
-                    runtime_key=runtime_key,
+                    **common_kwargs,
                     stage="budget_exceeded",
                     tokens_used=snap.tokens_used,
                     cost_usd=snap.cost_usd,
                     calls_used=snap.calls_used,
+                    prompt_chars=base_prompt_chars,
                     error_message=str(exc),
                     metadata={"exceeded_dimension": snap.exceeded_dimension},
                 ),
@@ -224,12 +375,12 @@ class EvolveWorker:
             await self._emit(
                 events,
                 EvolveStageEvent(
-                    evolve_run_id=evolve_run_id,
-                    runtime_key=runtime_key,
+                    **common_kwargs,
                     stage="failed",
                     tokens_used=snap.tokens_used,
                     cost_usd=snap.cost_usd,
                     calls_used=snap.calls_used,
+                    prompt_chars=base_prompt_chars,
                     error_message=str(exc),
                 ),
             )
@@ -242,6 +393,80 @@ class EvolveWorker:
                 events=tuple(events),
             )
 
+        selected_eval = result.selected_eval
+        eval_summary = selected_eval.to_dict()
+        winner_outcome = next(
+            (o for o in result.outcomes if o.proposal_id == result.selected_proposal_id),
+            None,
+        )
+        overfit_suspected: bool | None = None
+        if winner_outcome is not None and winner_outcome.gate_verdict is not None:
+            overfit_suspected = winner_outcome.gate_verdict.overfit_suspected
+            eval_summary["gate_verdict"] = winner_outcome.gate_verdict.to_dict()
+
+        eff_bundle = result.selected_bundle or self.engine.target.base_bundle
+        prompt_chars = _count_prompt_chars(eff_bundle.system_prompts)
+        archive_sha256 = result.archive_result.sha256 if result.archive_result is not None else None
+        archive_uri: str | None = None
+
+        if result.decision == "PROMOTE_CANDIDATE" and self._checkpoint_publisher is not None:
+            assert result.checkpoint_id is not None
+            try:
+                reg_resp = await self._checkpoint_publisher.register_checkpoint(
+                    runtime_key=runtime_key,
+                    checkpoint_id=result.checkpoint_id,
+                    tenant_scope=eff_scope,
+                    app_version=app_version,
+                    app_base_commit=app_base_commit,
+                    parent_id=eff_base_ckpt,
+                    evolve_run_id=evolve_run_id,
+                    bundle=eff_bundle,
+                    eval_summary=eval_summary,
+                    archive_path=(
+                        result.archive_result.archive_path if result.archive_result is not None else None
+                    ),
+                    archive_sha256=archive_sha256,
+                    status="eval_passed",
+                )
+            except Exception as exc:
+                snap = result.budget_snapshot
+                await self._emit(
+                    events,
+                    EvolveStageEvent(
+                        **common_kwargs,
+                        stage="failed",
+                        result_checkpoint_id=result.checkpoint_id,
+                        checkpoint_id=result.checkpoint_id,
+                        diag_score=selected_eval.diag.pass_rate,
+                        regression_score=selected_eval.regression.pass_rate,
+                        holdout_score=selected_eval.holdout.pass_rate,
+                        tool_error_rate=selected_eval.tool_error_rate,
+                        avg_steps=selected_eval.avg_steps,
+                        prompt_chars=prompt_chars,
+                        overfit_suspected=overfit_suspected,
+                        archive_sha256=archive_sha256,
+                        eval_summary=eval_summary,
+                        tokens_used=snap.tokens_used,
+                        cost_usd=snap.cost_usd,
+                        calls_used=snap.calls_used,
+                        error_message=f"checkpoint_register failed: {exc}",
+                    ),
+                )
+                return WorkerRunOutcome(
+                    evolve_run_id=evolve_run_id,
+                    final_stage="failed",
+                    result=result,
+                    error_message=f"checkpoint_register failed: {exc}",
+                    budget_exceeded=False,
+                    events=tuple(events),
+                )
+            raw_uri = reg_resp.get("archiveUri") or reg_resp.get("archive_uri")
+            if isinstance(raw_uri, str) and raw_uri.strip():
+                archive_uri = raw_uri.strip()
+            raw_sha = reg_resp.get("archiveSha256") or reg_resp.get("archive_sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                archive_sha256 = raw_sha.strip()
+
         snap = result.budget_snapshot
         final_stage: EvolveStage = (
             "awaiting_review" if result.decision == "PROMOTE_CANDIDATE" else "rejected"
@@ -249,13 +474,23 @@ class EvolveWorker:
         await self._emit(
             events,
             EvolveStageEvent(
-                evolve_run_id=evolve_run_id,
-                runtime_key=runtime_key,
+                **common_kwargs,
                 stage=final_stage,
                 tokens_used=snap.tokens_used,
                 cost_usd=snap.cost_usd,
                 calls_used=snap.calls_used,
                 checkpoint_id=result.checkpoint_id,
+                result_checkpoint_id=result.checkpoint_id,
+                diag_score=selected_eval.diag.pass_rate,
+                regression_score=selected_eval.regression.pass_rate,
+                holdout_score=selected_eval.holdout.pass_rate,
+                tool_error_rate=selected_eval.tool_error_rate,
+                avg_steps=selected_eval.avg_steps,
+                prompt_chars=prompt_chars,
+                overfit_suspected=overfit_suspected,
+                archive_uri=archive_uri,
+                archive_sha256=archive_sha256,
+                eval_summary=eval_summary,
                 metadata={
                     "decision": result.decision,
                     "epoch_id": result.epoch_id,

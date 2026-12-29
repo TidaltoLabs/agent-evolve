@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -19,10 +20,34 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     ToolSpec,
 )
-from tidaltolabs.agent_core.checkpoint import HarnessBundle, ShadowCallRecord
-from tidaltolabs.agent_core.hooks.contracts import ToolProceed, ToolShortCircuitOk
+from tidaltolabs.agent_core.checkpoint import (
+    HarnessBundle,
+    ShadowCallRecord,
+    ToolRecordReplayInterceptor,
+)
+from tidaltolabs.agent_core.hooks.contracts import ToolProceed, ToolShortCircuitErr, ToolShortCircuitOk
 from tidaltolabs.agent_eval import EvalSetSummary
 from tidaltolabs.agent_llm import TokenUsage
+
+# 严格对齐 agent-runtime 安全标识符规范（禁控制字符、路径分隔符、冒号、'..'、末尾 '.' 与 '.lock'）
+_SAFE_TENANT_SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_tenant_scope(tenant_scope: str) -> str:
+    """校验租户域标识 `tenant_scope`（默认 `global`），严防路径穿越与注入。"""
+    if not isinstance(tenant_scope, str):
+        raise ValueError("tenant_scope 必须为字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in tenant_scope):
+        raise ValueError(f"tenant_scope 包含控制字符: {tenant_scope!r}")
+    if not tenant_scope or tenant_scope != tenant_scope.strip():
+        raise ValueError(f"tenant_scope 不能为空且不得包含首尾空白: {tenant_scope!r}")
+    if ".." in tenant_scope or "/" in tenant_scope or "\\" in tenant_scope or ":" in tenant_scope:
+        raise ValueError(f"tenant_scope 包含非法路径或盘符字符: {tenant_scope!r}")
+    if tenant_scope.endswith(".") or tenant_scope.lower().endswith(".lock"):
+        raise ValueError(f"tenant_scope 不能以 '.' 或 '.lock' 结尾: {tenant_scope!r}")
+    if not _SAFE_TENANT_SCOPE_RE.fullmatch(tenant_scope):
+        raise ValueError(f"tenant_scope 格式非法: {tenant_scope!r}")
+    return tenant_scope
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,6 +94,7 @@ class TraceCase:
 
     case_id: str
     runtime_key: str
+    tenant_scope: str = "global"
     domain: str = "general"
     user_message: str = ""
     trajectory: tuple[Mapping[str, Any], ...] = ()
@@ -82,6 +108,7 @@ class TraceCase:
             raise ValueError("case_id 不能为空")
         if not self.runtime_key.strip():
             raise ValueError("runtime_key 不能为空")
+        validate_tenant_scope(self.tenant_scope)
         if self.tool_error_count < 0:
             raise ValueError("tool_error_count 不能为负数")
         if self.step_count < 0:
@@ -92,6 +119,7 @@ class TraceCase:
         return {
             "case_id": self.case_id,
             "runtime_key": self.runtime_key,
+            "tenant_scope": self.tenant_scope,
             "domain": self.domain,
             "user_message": self.user_message,
             "trajectory": [dict(item) for item in self.trajectory],
@@ -102,10 +130,17 @@ class TraceCase:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], *, default_runtime_key: str = "") -> TraceCase:
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        default_runtime_key: str = "",
+        default_tenant_scope: str = "global",
+    ) -> TraceCase:
         """从 REST 返回字典构造脱敏 `TraceCase`。"""
         case_id = str(data.get("case_id") or data.get("caseId") or "").strip()
         runtime_key = str(data.get("runtime_key") or data.get("runtimeKey") or default_runtime_key).strip()
+        tenant_scope = str(data.get("tenant_scope") or data.get("tenantScope") or default_tenant_scope).strip()
         domain = str(data.get("domain") or "general").strip() or "general"
         user_message = str(data.get("user_message") or data.get("userMessage") or "")
         raw_traj = data.get("trajectory") or ()
@@ -119,6 +154,7 @@ class TraceCase:
         return cls(
             case_id=case_id,
             runtime_key=runtime_key,
+            tenant_scope=tenant_scope,
             domain=domain,
             user_message=user_message,
             trajectory=traj,
@@ -205,13 +241,16 @@ async def run_shadow_probe_tool_call(
     call: ToolCallRequest,
     mode: ModeSpec,
     ctx: AgentContext,
+    *,
+    replay_interceptor: ToolRecordReplayInterceptor | None = None,
 ) -> ToolResult:
-    """在强制挂载 `ShadowWriteInterceptor` 的前提下执行单次 Probe 工具调用。
+    """在强制挂载 `ShadowWriteInterceptor`（及可选 `ToolRecordReplayInterceptor`）前提下执行 Probe 工具调用。
 
-    严守 C90（Fail-Closed）：
-    - 仅当工具已注册且 `type(spec.risk_level) is ToolRiskLevel and spec.risk_level is ToolRiskLevel.READ`
-      时才调用真实 `spec.handler`；
-    - 其余任何写工具、审批工具、禁用工具或未知工具一律由拦截器短路返回确定性模拟响应。
+    严守 C90（Fail-Closed）与拦截顺序（`order=0` 影子写拦截 → `order=1` 录播回放拦截）：
+    - 非 `ToolRiskLevel.READ`、命中 `deny_tools`/`deny_predicate` 或未知工具一律由影子拦截器短路拦截；
+    - 通过影子拦截后，若挂载 `replay_interceptor` 则优先查录播夹具；
+      命中或 `fail_closed`/`shadow_stub` 未命中直接短路返回；
+    - 仅当最终放行且工具严格为 `ToolRiskLevel.READ` 时才调用真实 `spec.handler`。
     """
     spec: ToolSpec | None = None
     for candidate in registry.list_all_specs():
@@ -227,7 +266,32 @@ async def run_shadow_probe_tool_call(
             summary=dict(verdict.summary),
             scope_key=call.scope_key,
         )
-    if isinstance(verdict, ToolProceed) and spec is not None and spec.risk_level is ToolRiskLevel.READ:
+    if not isinstance(verdict, ToolProceed):
+        return ToolResult(
+            ok=False,
+            error_code="SHADOW_BLOCKED",
+            error_message=f"Tool {call.name!r} blocked by ShadowWriteInterceptor fail-closed policy.",
+            scope_key=call.scope_key,
+        )
+
+    if replay_interceptor is not None:
+        replay_verdict = await replay_interceptor.before_tool(call, spec, mode, ctx)
+        if isinstance(replay_verdict, ToolShortCircuitOk):
+            return ToolResult(
+                ok=True,
+                text=replay_verdict.observation,
+                summary=dict(replay_verdict.summary),
+                scope_key=call.scope_key,
+            )
+        if isinstance(replay_verdict, ToolShortCircuitErr):
+            return ToolResult(
+                ok=False,
+                error_code=replay_verdict.error_code,
+                error_message=replay_verdict.hint,
+                scope_key=call.scope_key,
+            )
+
+    if spec is not None and spec.risk_level is ToolRiskLevel.READ:
         return await spec.handler(dict(call.arguments), ctx)
     return ToolResult(
         ok=False,
@@ -291,4 +355,5 @@ __all__ = [
     "TraceCase",
     "compute_dataset_sha256",
     "run_shadow_probe_tool_call",
+    "validate_tenant_scope",
 ]

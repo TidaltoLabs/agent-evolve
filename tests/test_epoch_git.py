@@ -250,3 +250,24 @@ def test_epoch_git_rejects_invalid_tags_symlink_patches_and_symlink_root(tmp_pat
             surface_files={"surface/prompt.md": "x\n"},
         )
     assert sentinel.read_text(encoding="utf-8") == "safe"
+
+
+def test_epoch_git_tenant_scope_isolation(tmp_path: Path) -> None:
+    """非 global 的 tenant_scope 必须隔离于 tenants/<scope>/ 子树且保持 global 旧布局不变。"""
+    ws_global = EpochGitWorkspace(tmp_path, "rt_t")
+    ws_a = EpochGitWorkspace(tmp_path, "rt_t", tenant_scope="tenant_a")
+    ws_b = EpochGitWorkspace(tmp_path, "rt_t", tenant_scope="tenant_b")
+
+    assert ws_global.repo_dir == (tmp_path / "epoch_git" / "rt_t").resolve()
+    assert ws_a.repo_dir == (tmp_path / "tenants" / "tenant_a" / "epoch_git" / "rt_t").resolve()
+    assert ws_b.repo_dir == (tmp_path / "tenants" / "tenant_b" / "epoch_git" / "rt_t").resolve()
+    assert ws_a.persistent_dir != ws_b.persistent_dir
+
+    r_a = ws_a.sync_epoch(app_version="1.0.0", app_base_commit="aaa", surface_files={"surface/p.md": "a\n"})
+    assert r_a.state.tenant_scope == "tenant_a"
+    assert "tenant_scope: tenant_a" in (ws_a.repo_dir / "manifest.yaml").read_text(encoding="utf-8")
+    loaded = ws_a.load_state()
+    assert loaded is not None and loaded.tenant_scope == "tenant_a"
+
+    with pytest.raises(ValueError, match="tenant_scope"):
+        EpochGitWorkspace(tmp_path, "rt_t", tenant_scope="../escape")

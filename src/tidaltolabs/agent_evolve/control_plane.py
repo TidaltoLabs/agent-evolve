@@ -1,0 +1,518 @@
+"""Harness² Worker 双向控制面客户端：Checkpoint 注册与人工审阅回执同步经验库。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from tidaltolabs.agent_core.checkpoint import (
+    HarnessBundle,
+    canonical_json_dumps,
+    validate_checkpoint_id,
+    validate_runtime_key,
+)
+
+from tidaltolabs.agent_evolve.library import ExperienceLibrary
+from tidaltolabs.agent_evolve.target import validate_tenant_scope
+from tidaltolabs.agent_evolve.trace_source import (
+    AuthMode,
+    assert_same_origin,
+    build_hmac_headers,
+    validate_endpoint_path,
+    validate_internal_base_url,
+)
+
+_APPROVED_STATUSES: frozenset[str] = frozenset({"approved", "canary", "active"})
+_REJECTED_STATUSES: frozenset[str] = frozenset({"rejected"})
+
+
+def _compute_bundle_sha256(bundle: Mapping[str, Any]) -> str:
+    """计算声明式 bundle 规范化 JSON 的 SHA-256 摘要（与 `agent_runtime.compute_bundle_sha256` 同构）。"""
+    return hashlib.sha256(canonical_json_dumps(dict(bundle)).encode("utf-8")).hexdigest()
+
+
+def _sanitize_request_error(
+    status_code: int,
+    method: str,
+    url: httpx.URL,
+    label: str,
+) -> httpx.HTTPStatusError:
+    """构造不含 Authorization / HMAC 凭据头的 HTTP 状态异常。"""
+    return httpx.HTTPStatusError(
+        f"{label} returned HTTP {status_code}",
+        request=httpx.Request(method, url),
+        response=httpx.Response(status_code),
+    )
+
+
+async def _read_bounded_json(
+    resp: httpx.Response,
+    *,
+    max_response_bytes: int,
+    label: str,
+) -> Any:
+    """流式读取响应并强制执行字节上限后解析 JSON。"""
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in resp.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > max_response_bytes:
+            raise ValueError(f"{label} response exceeds max_response_bytes ({max_response_bytes})")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    if not raw.strip():
+        return None
+    return json.loads(raw.decode("utf-8"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ControlPlaneClientConfig:
+    """控制面内部 REST 客户端统一配置（强制 SSRF/同源校验与凭据脱敏）。"""
+
+    base_url: str
+    auth_mode: AuthMode = "bearer"
+    auth_token: str = field(default="", repr=False)
+    hmac_secret: str = field(default="", repr=False)
+    hmac_key_id: str = "evolve-worker"
+    allow_insecure_http: bool = False
+    timeout_seconds: float = 30.0
+    max_response_bytes: int = 16_777_216
+
+    def __post_init__(self) -> None:
+        validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
+        if self.auth_mode == "bearer" and not self.auth_token.strip():
+            raise ValueError("bearer 鉴权模式下 auth_token 不能为空")
+        if self.auth_mode == "hmac" and not self.hmac_secret.strip():
+            raise ValueError("hmac 鉴权模式下 hmac_secret 不能为空")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds 必须 > 0")
+        if self.max_response_bytes < 1:
+            raise ValueError("max_response_bytes 必须 >= 1")
+
+    def build_headers(
+        self,
+        *,
+        method: str,
+        path_with_query: str,
+        body: bytes = b"",
+        timestamp: int | None = None,
+    ) -> dict[str, str]:
+        """构造 Bearer 或 HMAC-SHA256 鉴权请求头（对请求体字节精确签名）。"""
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if body:
+            headers["Content-Type"] = "application/json"
+        if self.auth_mode == "bearer":
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        else:
+            headers.update(
+                build_hmac_headers(
+                    method=method,
+                    path_with_query=path_with_query,
+                    secret=self.hmac_secret,
+                    key_id=self.hmac_key_id,
+                    timestamp=timestamp,
+                    body=body,
+                )
+            )
+        return headers
+
+
+class RestCheckpointPublisher:
+    """向控制面 `POST /internal/evolve/checkpoints` 幂等注册候选 Checkpoint。"""
+
+    def __init__(
+        self,
+        config: ControlPlaneClientConfig,
+        *,
+        endpoint_path: str = "/internal/evolve/checkpoints",
+        client: httpx.AsyncClient | None = None,
+        clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.endpoint_path = validate_endpoint_path(endpoint_path)
+        self._base_origin = validate_internal_base_url(
+            config.base_url,
+            allow_insecure_http=config.allow_insecure_http,
+        )
+        self._client = client
+        self._clock_fn = clock_fn
+
+    def __repr__(self) -> str:
+        return (
+            f"RestCheckpointPublisher(base_url={self.config.base_url!r}, "
+            f"endpoint_path={self.endpoint_path!r}, auth_mode={self.config.auth_mode!r}, "
+            f"allow_insecure_http={self.config.allow_insecure_http!r})"
+        )
+
+    async def register_checkpoint(
+        self,
+        *,
+        runtime_key: str,
+        checkpoint_id: str,
+        bundle: Mapping[str, Any] | HarnessBundle,
+        tenant_scope: str = "global",
+        app_version: str = "0.0.0",
+        app_base_commit: str = "",
+        min_code_version: str = "0.0.0",
+        parent_id: str | None = None,
+        origin: str = "harness2_evolve",
+        evolve_run_id: str | None = None,
+        content_sha256: str | None = None,
+        eval_summary: Mapping[str, Any] | None = None,
+        archive_path: str | Path | None = None,
+        archive_uri: str | None = None,
+        archive_sha256: str | None = None,
+        status: Literal["draft", "eval_passed"] = "eval_passed",
+    ) -> dict[str, Any]:
+        """构造对齐 `WorkerCheckpointRegisterBody` 的载荷并幂等注册候选 Checkpoint。"""
+        clean_rk = validate_runtime_key(runtime_key)
+        clean_cid = validate_checkpoint_id(checkpoint_id)
+        clean_scope = validate_tenant_scope(tenant_scope)
+        if parent_id is not None:
+            validate_checkpoint_id(parent_id)
+
+        bundle_dict = bundle.to_dict() if isinstance(bundle, HarnessBundle) else dict(bundle)
+        computed_sha = _compute_bundle_sha256(bundle_dict)
+        if content_sha256 is not None:
+            actual_sha = content_sha256.strip().lower()
+            if actual_sha != computed_sha:
+                raise ValueError("content_sha256 与 bundle 规范化 SHA-256 摘要不一致")
+            final_content_sha = actual_sha
+        else:
+            final_content_sha = computed_sha
+
+        final_archive_sha = archive_sha256.strip().lower() if archive_sha256 else None
+        archive_base64: str | None = None
+        if archive_path is not None:
+            path = Path(archive_path)
+            if path.is_symlink():
+                raise ValueError(f"archive_path 严禁为符号链接: {path}")
+            if not path.is_file():
+                raise ValueError(f"archive_path 不存在或不是普通文件: {path}")
+            raw_archive = path.read_bytes()
+            computed_arch_sha = hashlib.sha256(raw_archive).hexdigest()
+            if final_archive_sha is not None and final_archive_sha != computed_arch_sha:
+                raise ValueError("archive_sha256 与本地归档文件实际 SHA-256 不一致")
+            final_archive_sha = computed_arch_sha
+            archive_base64 = base64.b64encode(raw_archive).decode("ascii")
+
+        payload: dict[str, Any] = {
+            "runtimeKey": clean_rk,
+            "checkpointId": clean_cid,
+            "tenantScope": clean_scope,
+            "appVersion": app_version,
+            "appBaseCommit": app_base_commit,
+            "minCodeVersion": min_code_version,
+            "parentId": parent_id,
+            "origin": origin,
+            "evolveRunId": evolve_run_id,
+            "bundle": bundle_dict,
+            "contentSha256": final_content_sha,
+            "evalSummary": dict(eval_summary) if eval_summary is not None else None,
+            "archiveUri": archive_uri,
+            "archiveSha256": final_archive_sha,
+            "archiveBase64": archive_base64,
+            "status": status,
+        }
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        endpoint = validate_endpoint_path(self.endpoint_path)
+        headers = self.config.build_headers(
+            method="POST",
+            path_with_query=endpoint,
+            body=body_bytes,
+            timestamp=int(self._clock_fn()),
+        )
+
+        async def _send(client: httpx.AsyncClient) -> dict[str, Any]:
+            req = client.build_request("POST", endpoint, content=body_bytes, headers=headers)
+            assert_same_origin(self._base_origin, req.url)
+            resp = await client.send(req, stream=True)
+            try:
+                if resp.status_code >= 400:
+                    raise _sanitize_request_error(
+                        resp.status_code,
+                        req.method,
+                        req.url,
+                        "REST checkpoint publisher",
+                    )
+                parsed = await _read_bounded_json(
+                    resp,
+                    max_response_bytes=self.config.max_response_bytes,
+                    label="REST checkpoint publisher",
+                )
+            finally:
+                await resp.aclose()
+            if parsed is None:
+                return {}
+            if not isinstance(parsed, Mapping):
+                raise ValueError("REST checkpoint publisher response must be a JSON object")
+            return dict(parsed)
+
+        if self._client is not None:
+            return await _send(self._client)
+        async with httpx.AsyncClient(
+            base_url=self.config.base_url,
+            timeout=self.config.timeout_seconds,
+        ) as client:
+            return await _send(client)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReviewSyncResult:
+    """人工审阅批注同步回流经验库的结果摘要。"""
+
+    fetched_count: int = 0
+    applied_count: int = 0
+    skipped_count: int = 0
+    last_cursor: str | None = None
+
+
+def _review_dedup_key(checkpoint_id: str, status: str, reviewed_at: str) -> str:
+    return json.dumps([checkpoint_id, status, reviewed_at], ensure_ascii=False, separators=(",", ":"))
+
+
+class RestReviewFeedbackSyncer:
+    """从控制面 `GET /internal/evolve/reviews` 幂等拉取人工审阅批注并回流 `ExperienceLibrary`。"""
+
+    def __init__(
+        self,
+        config: ControlPlaneClientConfig,
+        library: ExperienceLibrary,
+        *,
+        runtime_key: str,
+        tenant_scope: str = "global",
+        state_path: str | Path | None = None,
+        endpoint_path: str = "/internal/evolve/reviews",
+        page_limit: int = 50,
+        client: httpx.AsyncClient | None = None,
+        clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.library = library
+        self.runtime_key = validate_runtime_key(runtime_key)
+        self.tenant_scope = validate_tenant_scope(tenant_scope)
+        self.endpoint_path = validate_endpoint_path(endpoint_path)
+        self._base_origin = validate_internal_base_url(
+            config.base_url,
+            allow_insecure_http=config.allow_insecure_http,
+        )
+        if page_limit < 1 or page_limit > 200:
+            raise ValueError("page_limit 必须在 [1, 200] 区间内")
+        self.page_limit = page_limit
+        default_state = library.library_dir / f".review_sync_state_{self.tenant_scope}.json"
+        self.state_path = Path(state_path) if state_path is not None else default_state
+        self._client = client
+        self._clock_fn = clock_fn
+
+    def __repr__(self) -> str:
+        return (
+            f"RestReviewFeedbackSyncer(base_url={self.config.base_url!r}, "
+            f"runtime_key={self.runtime_key!r}, tenant_scope={self.tenant_scope!r}, "
+            f"endpoint_path={self.endpoint_path!r}, auth_mode={self.config.auth_mode!r})"
+        )
+
+    def _load_state(self) -> tuple[str | None, set[str]]:
+        if self.state_path.is_symlink():
+            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
+        if not self.state_path.is_file():
+            return None, set()
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, set()
+        if not isinstance(raw, Mapping):
+            return None, set()
+        raw_since = raw.get("since")
+        since = str(raw_since) if isinstance(raw_since, str) and raw_since.strip() else None
+        raw_processed = raw.get("processed")
+        processed = (
+            {str(item) for item in raw_processed if isinstance(item, str) and item}
+            if isinstance(raw_processed, list)
+            else set()
+        )
+        return since, processed
+
+    def _save_state(self, since: str | None, processed: set[str]) -> None:
+        if self.state_path.is_symlink():
+            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "since": since,
+                "processed": sorted(processed),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".review_sync_",
+            suffix=".tmp",
+            dir=str(self.state_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, self.state_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _extract_items(parsed: Any) -> list[Mapping[str, Any]]:
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, Mapping)]
+        if isinstance(parsed, Mapping):
+            for key in ("items", "data", "reviews"):
+                candidate = parsed.get(key)
+                if isinstance(candidate, list):
+                    return [item for item in candidate if isinstance(item, Mapping)]
+        raise ValueError("REST review feedback response must be a JSON array or wrapped list object")
+
+    async def sync(
+        self,
+        *,
+        since: str | None = None,
+        limit: int | None = None,
+    ) -> ReviewSyncResult:
+        """拉取人工审阅回执，按 `(checkpoint_id, status, reviewed_at)` 去重后写入经验库。"""
+        saved_since, processed = self._load_state()
+        eff_since = since if since is not None else saved_since
+        eff_limit = int(limit if limit is not None else self.page_limit)
+        if eff_limit < 1 or eff_limit > 200:
+            raise ValueError("limit 必须在 [1, 200] 区间内")
+
+        endpoint = validate_endpoint_path(self.endpoint_path)
+        params: dict[str, str] = {
+            "runtimeKey": self.runtime_key,
+            "tenantScope": self.tenant_scope,
+            "limit": str(eff_limit),
+        }
+        if eff_since:
+            params["since"] = eff_since
+        url = httpx.URL(endpoint, params=params)
+        path_with_query = str(url)
+        headers = self.config.build_headers(
+            method="GET",
+            path_with_query=path_with_query,
+            timestamp=int(self._clock_fn()),
+        )
+
+        async def _fetch(client: httpx.AsyncClient) -> Any:
+            req = client.build_request("GET", path_with_query, headers=headers)
+            assert_same_origin(self._base_origin, req.url)
+            resp = await client.send(req, stream=True)
+            try:
+                if resp.status_code >= 400:
+                    raise _sanitize_request_error(
+                        resp.status_code,
+                        req.method,
+                        req.url,
+                        "REST review feedback syncer",
+                    )
+                return await _read_bounded_json(
+                    resp,
+                    max_response_bytes=self.config.max_response_bytes,
+                    label="REST review feedback syncer",
+                )
+            finally:
+                await resp.aclose()
+
+        if self._client is not None:
+            parsed = await _fetch(self._client)
+        else:
+            async with httpx.AsyncClient(
+                base_url=self.config.base_url,
+                timeout=self.config.timeout_seconds,
+            ) as client:
+                parsed = await _fetch(client)
+
+        items = self._extract_items(parsed)
+        applied = 0
+        skipped = 0
+        next_cursor = eff_since
+
+        for item in items:
+            raw_rk = item.get("runtimeKey") or item.get("runtime_key")
+            if raw_rk is not None and str(raw_rk).strip() != self.runtime_key:
+                raise ValueError(
+                    f"审阅回执 runtime_key 不匹配（拒绝跨运行时数据）: "
+                    f"expected={self.runtime_key!r}, actual={str(raw_rk)!r}"
+                )
+            raw_scope = item.get("tenantScope") or item.get("tenant_scope")
+            if raw_scope is not None and str(raw_scope).strip() != self.tenant_scope:
+                raise ValueError(
+                    f"审阅回执 tenant_scope 不匹配（拒绝跨租户数据）: "
+                    f"expected={self.tenant_scope!r}, actual={str(raw_scope)!r}"
+                )
+            checkpoint_id = str(item.get("checkpointId") or item.get("checkpoint_id") or "").strip()
+            status = str(item.get("status") or "").strip().lower()
+            reviewed_at = str(item.get("reviewedAt") or item.get("reviewed_at") or "").strip()
+            if not checkpoint_id or not status or not reviewed_at:
+                skipped += 1
+                continue
+
+            if next_cursor is None or reviewed_at > next_cursor:
+                next_cursor = reviewed_at
+
+            dedup_key = _review_dedup_key(checkpoint_id, status, reviewed_at)
+            if dedup_key in processed:
+                skipped += 1
+                continue
+
+            if status in _APPROVED_STATUSES:
+                approved = True
+            elif status in _REJECTED_STATUSES:
+                approved = False
+            else:
+                skipped += 1
+                continue
+
+            raw_note = item.get("reviewNote") if "reviewNote" in item else item.get("review_note")
+            note = str(raw_note or "").strip() or f"状态变更为 {status}"
+            raw_reviewer = (
+                item.get("reviewedByName")
+                or item.get("reviewed_by_name")
+                or item.get("reviewedBy")
+                or item.get("reviewed_by")
+                or "human"
+            )
+            reviewer = str(raw_reviewer).strip() or "human"
+
+            self.library.record_human_review(
+                checkpoint_id,
+                approved=approved,
+                note=note,
+                reviewer=reviewer,
+            )
+            processed.add(dedup_key)
+            applied += 1
+
+        if items or (eff_since is not None and saved_since != eff_since):
+            self._save_state(next_cursor, processed)
+
+        return ReviewSyncResult(
+            fetched_count=len(items),
+            applied_count=applied,
+            skipped_count=skipped,
+            last_cursor=next_cursor,
+        )
+
+
+__all__ = [
+    "ControlPlaneClientConfig",
+    "RestCheckpointPublisher",
+    "RestReviewFeedbackSyncer",
+    "ReviewSyncResult",
+]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import shutil
 from collections.abc import Sequence
@@ -20,8 +21,12 @@ from tidaltolabs.agent_core.checkpoint import (
     ShadowCallRecord,
     SurfaceValidationReport,
     SurfaceValidator,
+    ToolRecordReplayInterceptor,
+    ToolReplayFixture,
     validate_checkpoint_id,
 )
+from tidaltolabs.agent_core.checkpoint.replay import ReplayMissPolicy
+from tidaltolabs.agent_core.checkpoint.shadow import DenyPredicate
 from tidaltolabs.agent_eval import (
     DEFAULT_VERDICT_MARKERS,
     LeakageTripwire,
@@ -44,6 +49,7 @@ from tidaltolabs.agent_evolve.target import (
     ThreeSetEvaluation,
     TraceCase,
     compute_dataset_sha256,
+    validate_tenant_scope,
 )
 
 ProposalDimension = Literal["INV", "DOM"]
@@ -61,6 +67,7 @@ class EvolveConfig:
     max_tokens: int | None = 200_000
     max_usd: float | None = 5.0
     max_calls: int | None = 200
+    tenant_scope: str = "global"
     gate_config: ThreeSetGateConfig = field(default_factory=ThreeSetGateConfig)
     domain: str = "general"
     extra_verdict_markers: tuple[str, ...] = ()
@@ -68,6 +75,14 @@ class EvolveConfig:
     archive_dir: str | Path | None = None
     apply_check_repo: str | Path | None = None
     existing_script_paths: tuple[str, ...] = ()
+    deny_tools: tuple[str, ...] = ()
+    deny_predicate: DenyPredicate | None = None
+    replay_fixture: ToolReplayFixture | None = None
+    replay_on_miss: ReplayMissPolicy = "fail_closed"
+    replay_ignore_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_tenant_scope(self.tenant_scope)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,6 +135,7 @@ class EvolveResult:
     evidence_dir: Path | None = None
     total_shadow_interceptions: int = 0
     attribution: AttributionStatus = "no_observed_effect"
+    selected_bundle: HarnessBundle | None = None
 
 
 @runtime_checkable
@@ -365,13 +381,32 @@ class EvolveEngine:
                     proposal,
                 )
 
-        # 强制挂载全新的 Fail-Closed ShadowWriteInterceptor
-        interceptor = ShadowWriteInterceptor(order=0, failure_policy="fail_closed")
+        # 强制挂载全新的 Fail-Closed ShadowWriteInterceptor（透传条件拦截配置）
+        interceptor = ShadowWriteInterceptor(
+            order=0,
+            failure_policy="fail_closed",
+            deny_tools=self.config.deny_tools,
+            deny_predicate=self.config.deny_predicate,
+        )
+        replay_interceptor: ToolRecordReplayInterceptor | None = None
+        if self.config.replay_fixture is not None:
+            replay_interceptor = ToolRecordReplayInterceptor(
+                self.config.replay_fixture,
+                on_miss=self.config.replay_on_miss,
+                ignore_keys=self.config.replay_ignore_keys,
+                order=1,
+                failure_policy="fail_closed",
+            )
+        probe_kwargs: dict[str, Any] = {
+            "proposal_id": proposal.proposal_id,
+            "shadow_interceptor": interceptor,
+        }
+        if replay_interceptor is not None and _accepts_keyword_arg(self.target.run_probe, "replay_interceptor"):
+            probe_kwargs["replay_interceptor"] = replay_interceptor
         probe = await self.target.run_probe(
             proposal.bundle,
             cases,
-            proposal_id=proposal.proposal_id,
-            shadow_interceptor=interceptor,
+            **probe_kwargs,
         )
         budget.record(probe.usage, cost_usd=probe.cost_usd, calls=1)
         shadow_records = interceptor.records or probe.shadow_records
@@ -464,6 +499,7 @@ class EvolveEngine:
 
             manifest_payload: dict[str, Any] = {
                 "runtime_key": self.target.runtime_key,
+                "tenant_scope": self.config.tenant_scope,
                 "checkpoint_id": checkpoint.checkpoint_id,
                 "epoch_id": epoch_id,
                 "app_version": self.target.app_version,
@@ -522,8 +558,9 @@ class EvolveEngine:
         """执行一轮完整的离线 `INV × DOM` 对比演进与收口。"""
         clean_checkpoint_id = validate_checkpoint_id(checkpoint_id)
         if evidence_dir is None:
-            evidence_base = self.workspace.root_dir / "evidence" / self.target.runtime_key
-            if evidence_base.is_symlink() or (self.workspace.root_dir / "evidence").is_symlink():
+            evidence_root = self.workspace.scope_root / "evidence"
+            evidence_base = evidence_root / self.target.runtime_key
+            if evidence_base.is_symlink() or evidence_root.is_symlink():
                 raise ValueError(f"evidence 根目录严禁为符号链接: {evidence_base}")
             raw_evidence_dir = evidence_base / clean_checkpoint_id
             target_evidence_dir = self._assert_safe_removable_dir(
@@ -709,7 +746,25 @@ class EvolveEngine:
             evidence_dir=target_evidence_dir,
             total_shadow_interceptions=total_shadows,
             attribution=attribution,
+            selected_bundle=winner_prop.bundle,
         )
+
+
+def _accepts_keyword_arg(func: Any, param_name: str) -> bool:
+    """检查目标可调用对象是否接受指定关键字参数（保持既有 `EvolveTarget` 协议向后兼容）。"""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == param_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 __all__ = [

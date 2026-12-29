@@ -22,7 +22,12 @@ from tidaltolabs.agent_core import (
     ToolRiskLevel,
     ToolSpec,
 )
-from tidaltolabs.agent_core.checkpoint import HarnessBundle
+from tidaltolabs.agent_core.checkpoint import (
+    HarnessBundle,
+    ToolRecordReplayInterceptor,
+    ToolReplayEntry,
+    ToolReplayFixture,
+)
 from tidaltolabs.agent_eval import EvalSetSummary, ThreeSetGateConfig
 from tidaltolabs.agent_llm import TokenUsage
 
@@ -463,3 +468,107 @@ def test_rest_stage_reporter_ssrf_and_worker_cli(tmp_path: Path) -> None:
         )
         == 2
     )
+
+
+async def test_engine_passes_deny_policy_and_replay_interceptor(tmp_path: Path) -> None:
+    """EvolveConfig 应透传 deny_tools/deny_predicate 并挂载 ToolRecordReplayInterceptor 到 Probe。"""
+    captured_replay: list[ToolRecordReplayInterceptor | None] = []
+    probe_results: list[tuple[bool, bool]] = []
+
+    class _ReplayAwareTarget(_StubTarget):
+        async def run_probe(
+            self,
+            bundle: HarnessBundle,
+            cases: Sequence[TraceCase],
+            *,
+            proposal_id: str,
+            shadow_interceptor: ShadowWriteInterceptor,
+            replay_interceptor: ToolRecordReplayInterceptor | None = None,
+        ) -> ProbeResult:
+            _ = (bundle, cases)
+            captured_replay.append(replay_interceptor)
+            ctx = AgentContext(
+                user_id="u",
+                username="u",
+                mode="default",
+                principal=None,
+                conversation_uid="c",
+                run_id=proposal_id,
+                llm=None,
+            )
+            r_hit = await run_shadow_probe_tool_call(
+                shadow_interceptor,
+                self.tool_registry,
+                ToolCallRequest(call_id="r1", name="read_kpi", arguments={"k": "gmv"}),
+                self.mode_spec,
+                ctx,
+                replay_interceptor=replay_interceptor,
+            )
+            r_pred = await run_shadow_probe_tool_call(
+                shadow_interceptor,
+                self.tool_registry,
+                ToolCallRequest(call_id="r2", name="read_kpi", arguments={"k": "secret"}),
+                self.mode_spec,
+                ctx,
+                replay_interceptor=replay_interceptor,
+            )
+            probe_results.append((bool(r_hit.summary.get("replayed")), bool(r_pred.summary.get("shadow_intercepted"))))
+            return ProbeResult(
+                proposal_id=proposal_id,
+                passed_cases=1,
+                total_cases=1,
+                shadow_records=shadow_interceptor.records,
+            )
+
+    class _OneDomGen:
+        async def generate(
+            self,
+            dimension: ProposalDimension,
+            *,
+            evidence_dir: Path,
+            base_bundle: HarnessBundle,
+            validation_feedback: tuple[str, ...] = (),
+            attempt: int = 0,
+        ) -> EvolveProposal | None:
+            _ = (evidence_dir, base_bundle, validation_feedback, attempt)
+            if dimension != "DOM":
+                return None
+            return EvolveProposal(
+                proposal_id="dom-replay",
+                dimension="DOM",
+                bundle=HarnessBundle(
+                    system_prompts={"system_0": "replay prompt read_kpi"},
+                    surface_paths=("surface/prompt.md",),
+                    tool_refs=("read_kpi",),
+                ),
+            )
+
+    fixture = ToolReplayFixture.from_entries(
+        [
+            ToolReplayEntry(
+                tool_name="read_kpi",
+                args_digest=ToolReplayFixture.canonical_args_digest("read_kpi", {"k": "gmv"}),
+                result_text="100",
+                ok=True,
+            )
+        ]
+    )
+    target = _ReplayAwareTarget()
+    ws = EpochGitWorkspace(tmp_path, target.runtime_key)
+    lib = ExperienceLibrary(tmp_path, target.runtime_key)
+    engine = EvolveEngine(
+        target,
+        ws,
+        lib,
+        _OneDomGen(),
+        config=EvolveConfig(
+            deny_tools=("delete_kpi",),
+            deny_predicate=lambda call, _spec, _ctx: "secret_arg" if call.arguments.get("k") == "secret" else None,
+            replay_fixture=fixture,
+            replay_on_miss="fail_closed",
+        ),
+    )
+    await engine.run_round([TraceCase(case_id="c1", runtime_key=target.runtime_key)], checkpoint_id="ckpt-rep")
+    assert len(captured_replay) == 1 and captured_replay[0] is not None
+    assert captured_replay[0].hits == 1
+    assert probe_results == [(True, True)]
