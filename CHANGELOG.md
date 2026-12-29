@@ -2,6 +2,27 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.3.1] - 2026-12-30
+
+### 新增
+
+- **统一评估摘要与 `KEEP_BASE` 双终态对齐**：`ThreeSetEvaluation.to_dict()` 透传 `failure_breakdown` / `sample_notes`；新增 `_summary_helpers.py` 导出 `summarize_proposal_outcome`、`pick_best_candidate_eval`、`build_unified_eval_summary`、`format_failure_breakdown_markdown` 与 `build_token_breakdown`；`EvolveResult` 新增 `best_candidate_eval`，`KEEP_BASE` 双终态均统一产出含 `baseline`、`best_candidate`、`outcomes`、`token_breakdown` 的 `eval_summary`（同时保留原有 `selected_eval` 与顶层 `gatePassed` 兼容）。
+- **并发门控与 Token 细项透传**：`EvolveConfig` 新增 `proposal_concurrency`（`=1` 严格按 `INV -> DOM` 串行，`>=2` 并发）；`EvolveStageEvent` 与归档 `eval_report.json` 统一透传 4 项 Token 细项（输入/输出/推理/缓存）。
+- **提案解析与 OpenAI 兼容流式客户端**：新增 `proposal_helpers.py`（`SharedDiagnosisProposalGenerator`、`strip_think_blocks`、`extract_json_object`、`apply_surgical_prompt_edits`、`SurgicalReplaceBlock`、`SurgicalEditResult`）与 `llm_helpers.py`（`OpenAiCompatConfig`、`OpenAiCompatEvolveClient`、`OpenAiCompatResponse`，支持流式 SSE 解析、`reasoning_tokens` / `cached_tokens`、504/超时单次降档与 `charge_id` 防双计）。
+- **样本池与冷启动安全回填**：新增 `trace_pool.py`（`TracePoolStore` 防软链/原子写/高信号淘汰、`split_three_sets` 永久互斥三集划分、`collect_with_backfill` 回填强制 `persist_cursor=False`）。
+- **敏感键预设与回放再导出**：`trace_source.py` 导出 `DEFAULT_SENSITIVE_TRACE_KEYS` 与 `SQL_BI_FORBIDDEN_TRACE_KEYS`；包顶层再导出 `TraceToReplayFixtureBuilder` 与 `ReplayFixtureBuildResult`。
+
+### 修复与加固（R10 三轮盲审）
+
+- **流式记账与 SSRF 加固**（`llm_helpers.py`）：流式超时或 HTTP 504 降档重试及最终抛错前按 attempt 级 `charge_id` 记账局部 usage 与 `calls=1`，遇 `BudgetExceededError` 立即停止重试；校验 `timeout_sec` 为有限正数，强制 `follow_redirects=False` 并执行 `resp.url` 同源断言。
+- **经验库防自锁自愈与域映射防回归**（`library.py`）：`ExperienceLibrary` 默认清洗裁决标记词，`rebuild_index()` 对 `INDEX.md` 全部插值字段执行清洗并以原子写入 + 防符号链接落盘；启用清洗时通过 `_heal_jsonl_file()` 原子重写自愈存量 `entries.jsonl`、`human_reviews.jsonl` 与 `no_entry_log.jsonl`；`_load_checkpoint_domain_index()` 仅跳过符号链接并校验目录名后以其作为可信领域映射，`record_human_review()` 校验缓存 `domain` 并非法回落 `general`。
+- **路径安全、摘要清洗与敏感键扩展**（`trace_pool.py`、`_summary_helpers.py`、`trace_source.py`）：`TracePoolStore._assert_no_symlink()` 逐级校验目标与全部非系统白名单祖先目录且保留原始 `..` 分段；`build_archive_payloads()` 与 `summarize_proposal_outcome()` 透传 `extra_verdict_markers` 清洗并保留标准 Schema 键；`_sanitize_three_set_dict()` 对清洗后碰撞的 `failure_breakdown` 键改为累加计数；`DEFAULT_SENSITIVE_TRACE_KEYS` 增补 `client_secret`、`private_key`、`x_api_key`、`set_cookie`、`id_token`、`auth_token`、`session_id`、`dsn`、`raw_token`。
+
+### 变更
+
+- 锁步升版自身版本为 `1.3.1`（保持 `Development Status :: 5 - Production/Stable`）。
+- 全部 `tidaltolabs-*` 依赖（含 `[runtime]` optional dependency）对齐稳定版下界 `>=1.3.1,<2.0`，同步更新 `templates/Dockerfile.evolve` 中 `EVOLVE_VERSION` 与 `EVAL_VERSION` 默认参数。
+
 ## [1.3.0] - 2026-12-29
 
 ### 正式版（GA）概述
