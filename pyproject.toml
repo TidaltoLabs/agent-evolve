@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-evolve"
-version = "1.3.0rc1"
+version = "1.3.0rc2"
 description = "Offline Harness² self-evolution engine with epoch-reset Git workspace, persistent cross-epoch experience library, shadow-write isolation, and deterministic checkpoint archives."
 readme = "README.md"
 license = "Apache-2.0"
@@ -34,10 +34,10 @@ classifiers = [
 dependencies = [
   "httpx>=0.27,<1.0",
   "PyYAML>=6.0",
-  "tidaltolabs-agent-protocol>=1.3.0rc1,<2.0",
-  "tidaltolabs-agent-llm>=1.3.0rc1,<2.0",
-  "tidaltolabs-agent-core>=1.3.0rc1,<2.0",
-  "tidaltolabs-agent-eval>=1.3.0rc1,<2.0",
+  "tidaltolabs-agent-protocol>=1.3.0rc2,<2.0",
+  "tidaltolabs-agent-llm>=1.3.0rc2,<2.0",
+  "tidaltolabs-agent-core>=1.3.0rc2,<2.0",
+  "tidaltolabs-agent-eval>=1.3.0rc2,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -46,7 +46,7 @@ server = [
   "uvicorn>=0.30,<1.0",
 ]
 runtime = [
-  "tidaltolabs-agent-runtime>=1.3.0rc1,<2.0",
+  "tidaltolabs-agent-runtime>=1.3.0rc2,<2.0",
 ]
 dev = [
   "pytest>=8.0",

@@ -2,6 +2,24 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.3.0-rc.2] - 2026-12-29
+
+### 新增
+
+- `control_plane.py`：新增 `ControlPlaneClientConfig`、`RestCheckpointPublisher`、`RestReviewFeedbackSyncer` 与 `ReviewSyncResult`，支持 `EvolveWorker` 启动前审阅回执去重同步与晋升后 Checkpoint 幂等注册；`RestCheckpointPublisher` 双写顶层 `gatePassed`（与 `gate_verdict.passed` 对齐）并兼容解包 `response_wrapper` 的 `data` 信封。
+- `worker.py`：`EvolveStageEvent` 扩充 `tenant_scope`、`app_version`、`app_base_commit`、`dataset_sha256`、`base_checkpoint_id`、`result_checkpoint_id`、`diag_score`、`regression_score`、`holdout_score`、`tool_error_rate`、`avg_steps`、`prompt_chars`、`overfit_suspected`、`archive_uri`、`archive_sha256`、`eval_summary` 共 16 个字段（完整对齐 `WorkerRunEventBody` 与遥测契约）。
+- 租户隔离全链路：新增 `validate_tenant_scope` 并贯穿 `TraceCase`、`RestTraceSourceConfig`、`FileTraceCursorStore`、`EpochGitWorkspace`、`EvolveConfig` 与 `EvolveWorker`（`global` 保持既有路径布局兼容，非 `global` 隔离于 `tenants/<scope>/` 子树）。
+- 录播回放集成：`EvolveConfig` 新增 `deny_tools` / `deny_predicate` / `replay_fixture` / `replay_on_miss` / `replay_ignore_keys`，`run_shadow_probe_tool_call` 集成可选 `ToolRecordReplayInterceptor`（`order=0` 影子写拦截优先于 `order=1` 录播回放）。
+
+### 修复与加固
+
+- `worker.py`：候选因过拟合或未达门禁被拒（`KEEP_BASE`）时，终态 `EvolveStageEvent` 仍完整填充 `overfit_suspected`、`eval_summary`、`gate_verdict` 与顶层 `gatePassed`；`RestStageReporter` 载荷同时保留 `timestamp` 与 `event_timestamp` 双写，支持 HMAC 鉴权并新增 `max_response_bytes`（默认 16 MiB）流式响应上限。
+- `trace_source.py`：`RestTraceSourceConfig` 新增 `forbidden_keys` 敏感键拦截，升级为大小写不敏感与 `camelCase`/`kebab-case` 分词归一化匹配；`validate_internal_base_url` 拦截十六进制/八进制/十进制整数等非规范 IPv4 字面量（SSRF 防绕过）；`FileTraceCursorStore` 增加目标与父目录 symlink 校验，并改为 `tempfile.mkstemp` + `os.replace` 原子写入。
+
+### 变更
+
+- 锁步对齐自身版本与全部 `tidaltolabs-*` 依赖（含 `[runtime]` optional dependency）至 `>=1.3.0rc2,<2.0`，同步更新 `templates/Dockerfile.evolve` 默认版本参数。
+
 ## [1.3.0-rc.1] - 2026-12-29
 
 ### 新增
