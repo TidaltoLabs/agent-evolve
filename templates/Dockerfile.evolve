@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+# 差分镜像参考模板（D49）：
+# 在不污染在线 Serving 基础镜像的前提下，增量叠加 agent-evolve、agent-eval 与 git。
+ARG BASE_APP_IMAGE=ghcr.io/tidaltolabs/example-app:1.3.0
+FROM ${BASE_APP_IMAGE}
+
+ARG EVOLVE_VERSION=1.3.0rc1
+ARG EVAL_VERSION=1.3.0rc1
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+       "tidaltolabs-agent-evolve==${EVOLVE_VERSION}" \
+       "tidaltolabs-agent-eval==${EVAL_VERSION}"
+
+ENV EVOLVE_WORKSPACE_ROOT=/var/lib/agent-evolve
+RUN mkdir -p "${EVOLVE_WORKSPACE_ROOT}/epoch_git" \
+             "${EVOLVE_WORKSPACE_ROOT}/archives" \
+             "${EVOLVE_WORKSPACE_ROOT}/persistent"
+
+# 独立 Worker 运行时以非 root 身份执行，严禁与在线 Serving 共进程
+USER 65532:65532
+WORKDIR /app
+
+ENTRYPOINT ["python", "-m", "tidaltolabs.agent_evolve.worker"]

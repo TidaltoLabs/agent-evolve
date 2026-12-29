@@ -1,0 +1,78 @@
+# 独立 Harness² Evolve Worker 参考清单（D48 / D49）
+# 按代归零的 epoch_git/ 可使用临时卷或独立 PVC；persistent/ 经验库必须挂载持久卷。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-evolve-worker
+  labels:
+    app.kubernetes.io/name: agent-evolve-worker
+    app.kubernetes.io/part-of: agent-kit
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-evolve-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-evolve-worker
+    spec:
+      serviceAccountName: agent-evolve-worker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: evolve-worker
+          image: ghcr.io/tidaltolabs/example-app-evolve:1.3.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: EVOLVE_RUNTIME_KEY
+              value: "default_assistant"
+            - name: EVOLVE_APP_VERSION
+              value: "1.3.0"
+            - name: EVOLVE_APP_BASE_COMMIT
+              value: "REPLACE_WITH_APP_COMMIT_SHA"
+            - name: EVOLVE_TRACE_API_URL
+              value: "http://agent-serving.internal/internal/evolve/traces"
+            - name: EVOLVE_REPORT_API_URL
+              value: "http://agent-serving.internal/internal/evolve/runs"
+            - name: EVOLVE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agent-evolve-secrets
+                  key: api-token
+            - name: EVOLVE_MAX_TOKENS
+              value: "200000"
+            - name: EVOLVE_MAX_USD
+              value: "5.0"
+            - name: EVOLVE_MAX_CALLS
+              value: "200"
+            - name: EVOLVE_WORKSPACE_ROOT
+              value: "/var/lib/agent-evolve"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+          volumeMounts:
+            - name: evolve-persistent
+              mountPath: /var/lib/agent-evolve/persistent
+            - name: evolve-archives
+              mountPath: /var/lib/agent-evolve/archives
+            - name: evolve-epoch-git
+              mountPath: /var/lib/agent-evolve/epoch_git
+      volumes:
+        - name: evolve-persistent
+          persistentVolumeClaim:
+            claimName: agent-evolve-persistent-pvc
+        - name: evolve-archives
+          persistentVolumeClaim:
+            claimName: agent-evolve-archives-pvc
+        - name: evolve-epoch-git
+          emptyDir: {}

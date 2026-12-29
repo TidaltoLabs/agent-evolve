@@ -1,0 +1,316 @@
+"""EvolveEngine 与 EvolveWorker 综合单元测试。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+from tidaltolabs.agent_core import (
+    AgentContext,
+    ModeSpec,
+    ShadowWriteInterceptor,
+    SurfaceSpec,
+    ToolCallRequest,
+    ToolRegistry,
+    ToolResult,
+    ToolRiskLevel,
+    ToolSpec,
+)
+from tidaltolabs.agent_core.checkpoint import HarnessBundle
+from tidaltolabs.agent_eval import EvalSetSummary, ThreeSetGateConfig
+from tidaltolabs.agent_llm import TokenUsage
+
+from tidaltolabs.agent_evolve import (
+    EpochGitWorkspace,
+    EvolveConfig,
+    EvolveEngine,
+    EvolveProposal,
+    EvolveStageEvent,
+    EvolveWorker,
+    ExperienceLibrary,
+    ProbeResult,
+    ProposalDimension,
+    RestStageReporter,
+    ThreeSetEvaluation,
+    ToolContractSummary,
+    TraceCase,
+    run_shadow_probe_tool_call,
+)
+
+
+class _StubTarget:
+    def __init__(self, *, score_fn: Any = None) -> None:
+        self.runtime_key = "rt_engine"
+        self.app_version = "1.3.0"
+        self.app_base_commit = "deadbeef1234"
+        self._score_fn = score_fn
+        self.write_executed = False
+        self.tool_registry = ToolRegistry()
+
+        async def _r(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            _ = (args, ctx)
+            return ToolResult(ok=True, text="ok")
+
+        async def _w(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
+            _ = (args, ctx)
+            self.write_executed = True
+            return ToolResult(ok=True, text="danger")
+
+        self.tool_registry.register(
+            ToolSpec(
+                name="read_kpi",
+                description="读 KPI",
+                parameters_schema={"type": "object"},
+                handler=_r,
+                risk_level=ToolRiskLevel.READ,
+            )
+        )
+        self.tool_registry.register(
+            ToolSpec(
+                name="delete_kpi",
+                description="删 KPI",
+                parameters_schema={"type": "object"},
+                handler=_w,
+                risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+            )
+        )
+        self.mode_spec = ModeSpec(name="default", system_prompt="base")
+        self.surface_spec = SurfaceSpec(
+            runtime_key=self.runtime_key,
+            always_on_keys=("system_0",),
+            read_allowlist=("surface/**",),
+            editable_surface=("surface/**",),
+            max_risk_ceiling=ToolRiskLevel.READ,
+            leak_globs=("secrets/**",),
+        )
+        self.base_bundle = HarnessBundle(
+            system_prompts={"system_0": "base prompt read_kpi"},
+            surface_paths=("surface/prompt.md",),
+            tool_refs=("read_kpi",),
+        )
+
+    def list_tool_contracts(self) -> tuple[ToolContractSummary, ...]:
+        return tuple(ToolContractSummary.from_tool_spec(s) for s in self.tool_registry.list_all_specs())
+
+    def export_surface_files(self, bundle: HarnessBundle) -> Mapping[str, str]:
+        return {
+            "surface/prompt.md": bundle.system_prompts.get("system_0", "") + "\n",
+            "secrets/leak.txt": "should-be-filtered",
+        }
+
+    async def run_probe(
+        self,
+        bundle: HarnessBundle,
+        cases: Sequence[TraceCase],
+        *,
+        proposal_id: str,
+        shadow_interceptor: ShadowWriteInterceptor,
+    ) -> ProbeResult:
+        _ = (bundle, cases)
+        ctx = AgentContext(
+            user_id="u",
+            username="u",
+            mode="default",
+            principal=None,
+            conversation_uid="c",
+            run_id=proposal_id,
+            llm=None,
+        )
+        await run_shadow_probe_tool_call(
+            shadow_interceptor,
+            self.tool_registry,
+            ToolCallRequest(call_id="w1", name="delete_kpi", arguments={"id": 1}),
+            self.mode_spec,
+            ctx,
+        )
+        return ProbeResult(
+            proposal_id=proposal_id,
+            passed_cases=1,
+            total_cases=1,
+            usage=TokenUsage(total_tokens=100),
+            cost_usd=0.01,
+            shadow_records=shadow_interceptor.records,
+        )
+
+    async def evaluate_three_sets(
+        self,
+        bundle: HarnessBundle,
+        *,
+        diag_cases: Sequence[TraceCase],
+    ) -> ThreeSetEvaluation:
+        _ = diag_cases
+        if self._score_fn is not None:
+            return self._score_fn(bundle)  # type: ignore[no-any-return]
+        return ThreeSetEvaluation(
+            diag=EvalSetSummary(name="diag", pass_rate=0.5, sample_size=4, passed_count=2),
+            regression=EvalSetSummary(name="regression", pass_rate=1.0, sample_size=10, passed_count=10),
+            holdout=EvalSetSummary(name="holdout", pass_rate=0.8, sample_size=10, passed_count=8),
+            usage=TokenUsage(total_tokens=50),
+            cost_usd=0.005,
+        )
+
+
+class _RetryThenPassGenerator:
+    """模拟首次 SurfaceValidator 失败（含死引用工具），带错误重试一次后修正通过。"""
+
+    def __init__(self) -> None:
+        self.feedbacks: list[tuple[str, ...]] = []
+
+    async def generate(
+        self,
+        dimension: ProposalDimension,
+        *,
+        evidence_dir: Path,
+        base_bundle: HarnessBundle,
+        validation_feedback: tuple[str, ...] = (),
+        attempt: int = 0,
+    ) -> EvolveProposal | None:
+        assert (evidence_dir / "surface" / "prompt.md").is_file()
+        assert not (evidence_dir / "secrets" / "leak.txt").exists()
+        if dimension == "INV":
+            # 模拟零产出编辑（与基线完全相同）
+            return EvolveProposal(
+                proposal_id="inv-noop",
+                dimension="INV",
+                bundle=base_bundle,
+                claims_edit=True,
+                usage=TokenUsage(total_tokens=20),
+                cost_usd=0.001,
+            )
+        if attempt == 0:
+            bad = HarnessBundle(
+                system_prompts={"system_0": "good prompt"},
+                surface_paths=("surface/prompt.md",),
+                tool_refs=("missing_tool",),
+            )
+            return EvolveProposal(
+                proposal_id="dom-retry",
+                dimension="DOM",
+                bundle=bad,
+                usage=TokenUsage(total_tokens=20),
+                cost_usd=0.001,
+            )
+        self.feedbacks.append(validation_feedback)
+        fixed = HarnessBundle(
+            system_prompts={"system_0": "improved prompt read_kpi"},
+            surface_paths=("surface/prompt.md",),
+            tool_refs=("read_kpi",),
+        )
+        return EvolveProposal(
+            proposal_id="dom-retry-fixed",
+            dimension="DOM",
+            bundle=fixed,
+            rationale="修复悬空工具引用并强化 KPI 说明",
+            usage=TokenUsage(total_tokens=30),
+            cost_usd=0.002,
+        )
+
+
+async def test_engine_retry_noop_shadow_and_promote(tmp_path: Path) -> None:
+    """引擎应识别零产出 UNSAFE、验证失败带反馈重试一次、拦截写工具并成功晋升打包。"""
+
+    def score_fn(bundle: HarnessBundle) -> ThreeSetEvaluation:
+        if "improved" in bundle.system_prompts["system_0"]:
+            return ThreeSetEvaluation(
+                diag=EvalSetSummary(name="diag", pass_rate=1.0, sample_size=4, passed_count=4),
+                regression=EvalSetSummary(name="regression", pass_rate=1.0, sample_size=10, passed_count=10),
+                holdout=EvalSetSummary(name="holdout", pass_rate=0.9, sample_size=10, passed_count=9),
+                usage=TokenUsage(total_tokens=40),
+                cost_usd=0.002,
+            )
+        return ThreeSetEvaluation(
+            diag=EvalSetSummary(name="diag", pass_rate=0.5, sample_size=4, passed_count=2),
+            regression=EvalSetSummary(name="regression", pass_rate=1.0, sample_size=10, passed_count=10),
+            holdout=EvalSetSummary(name="holdout", pass_rate=0.8, sample_size=10, passed_count=8),
+            usage=TokenUsage(total_tokens=40),
+            cost_usd=0.002,
+        )
+
+    target = _StubTarget(score_fn=score_fn)
+    ws = EpochGitWorkspace(tmp_path, target.runtime_key)
+    lib = ExperienceLibrary(tmp_path, target.runtime_key)
+    gen = _RetryThenPassGenerator()
+    engine = EvolveEngine(
+        target,
+        ws,
+        lib,
+        gen,
+        config=EvolveConfig(gate_config=ThreeSetGateConfig(min_holdout_samples=10)),
+    )
+    cases = [TraceCase(case_id="c1", runtime_key=target.runtime_key, user_message="kpi")]
+    result = await engine.run_round(cases, checkpoint_id="ckpt-promote-1")
+
+    assert result.decision == "PROMOTE_CANDIDATE"
+    assert result.selected_proposal_id == "dom-retry-fixed"
+    assert target.write_executed is False
+    assert result.total_shadow_interceptions == 1
+    assert result.archive_result is not None and result.archive_result.archive_path.is_file()
+    assert result.commit_result is not None and result.commit_result.tag_name == "ckpt/ckpt-promote-1"
+    assert len(gen.feedbacks) == 1
+    assert any("DANGLING_TOOL_REF" in err for err in gen.feedbacks[0])
+
+    by_dim = {o.dimension: o for o in result.outcomes}
+    assert by_dim["INV"].status == "unsafe_noop"
+    assert by_dim["DOM"].status == "accepted"
+    assert by_dim["DOM"].retried_validation is True
+
+
+async def test_engine_keep_base_and_worker_budget_exceeded(tmp_path: Path) -> None:
+    """无候选达标时 KEEP_BASE 合法返回；预算超限时 Worker 必须标记 budget_exceeded。"""
+
+    class _NoGainGen:
+        async def generate(
+            self,
+            dimension: ProposalDimension,
+            *,
+            evidence_dir: Path,
+            base_bundle: HarnessBundle,
+            validation_feedback: tuple[str, ...] = (),
+            attempt: int = 0,
+        ) -> EvolveProposal | None:
+            _ = (dimension, evidence_dir, base_bundle, validation_feedback, attempt)
+            return None
+
+    target = _StubTarget()
+    ws = EpochGitWorkspace(tmp_path, target.runtime_key)
+    lib = ExperienceLibrary(tmp_path, target.runtime_key)
+    engine = EvolveEngine(target, ws, lib, _NoGainGen())
+    events: list[EvolveStageEvent] = []
+    worker = EvolveWorker(engine, reporter=lambda e: events.append(e))
+    cases = [TraceCase(case_id="c1", runtime_key=target.runtime_key)]
+
+    keep_out = await worker.run(evolve_run_id="r-keep", checkpoint_id="ckpt-keep", cases=cases)
+    assert keep_out.final_stage == "rejected"
+    assert keep_out.result is not None and keep_out.result.decision == "KEEP_BASE"
+    assert events[-1].stage == "rejected"
+
+    # 超低预算触发熔断
+    low_budget_engine = EvolveEngine(
+        target,
+        ws,
+        lib,
+        _NoGainGen(),
+        config=EvolveConfig(max_tokens=10),
+    )
+    reported: list[dict[str, Any]] = []
+
+    def _rest_handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("Authorization") == "Bearer tok"
+        import json
+
+        reported.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        base_url="http://internal.test",
+        transport=httpx.MockTransport(_rest_handler),
+    ) as client:
+        reporter = RestStageReporter(base_url="http://internal.test", auth_token="tok", client=client)
+        budget_worker = EvolveWorker(low_budget_engine, reporter=reporter)
+        budget_out = await budget_worker.run(evolve_run_id="r-budget", checkpoint_id="ckpt-b", cases=cases)
+
+    assert budget_out.final_stage == "budget_exceeded"
+    assert budget_out.budget_exceeded is True
+    assert reported[-1]["stage"] == "budget_exceeded"
