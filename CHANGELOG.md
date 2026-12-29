@@ -2,6 +2,27 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.3.0] - 2026-12-29
+
+### 正式版（GA）概述
+
+`tidaltolabs-agent-evolve` 首个正式稳定版（`1.3.0`，`Development Status :: 5 - Production/Stable`），完整汇集 `v1.3.0-rc.1` 与 `v1.3.0-rc.2` 阶段能力并在 `ac44a1d` 上补齐跨时区游标与 multipart 归档上传：
+
+- **Harness² 离线自进化引擎与工作区**：提供 `EvolveTarget`、`EvolveEngine`、`EvolveWorker` 与零凭据演练入口，支持 `INV` × `DOM` 双维并发提案、强制 `ShadowWriteInterceptor` + `EvolveBudgetGuard` Probe、证据合成与 `ThreeSetGate` 硬过滤；内置 `EpochGitWorkspace` 实现 0 历史按代归零工作 Git、原子 Checkpoint Commit 与 Tag；内置固定 6 项确定性 `.tar.gz` 归档打包与 TarSlip 防御。
+- **跨代经验库与双向控制面闭环**：提供持久化 `ExperienceLibrary`（四态因果归因、`NO_ENTRY`、`record_human_review` 与 `INDEX.md` 动态重建），以及 `ControlPlaneClientConfig`、`RestReviewFeedbackSyncer`、`RestCheckpointPublisher` 与 `RestStageReporter`；拒收态（`KEEP_BASE`）完整上报 `overfit_suspected`、`eval_summary`、`gate_verdict` 与顶层 `gatePassed`，并双写 `timestamp` / `event_timestamp`。
+- **租户隔离与安全加固**：全链路贯穿 `tenant_scope`（`validate_tenant_scope`、`tenants/<scope>/` 子树隔离），支持 `forbidden_keys` 大小写不敏感与分词归一化拦截、非规范 IPv4 SSRF 防绕过、`FileTraceCursorStore` symlink 校验与原子写入，以及流式有界响应读取。
+- **录播回放集成**：`run_shadow_probe_tool_call` 与 `EvolveConfig` 集成可选 `ToolRecordReplayInterceptor`（`order=0` 影子写拦截优先于 `order=1` 录播回放）。
+
+### 新增与修复（相对 `1.3.0-rc.2`）
+
+- `control_plane.py`：`RestReviewFeedbackSyncer.sync` 新增 `_parse_utc_timestamp`，双方均可解析时按 UTC aware datetime 比较游标，兼容 `Z`/`z`/偏移量与无时区 ISO-8601 时间戳，否则回退原字符串比较并保留原始 `reviewed_at` 作为 `last_cursor`。
+- `control_plane.py`：`RestCheckpointPublisher.register_checkpoint` 新增可选参数 `upload_mode: Literal["base64", "multipart"] = "base64"`；在 `multipart` 模式下校验参数值、剔除 `archiveBase64`、保留含 boundary 的 `Content-Type` 并基于 `exact_body_bytes` 计算 HMAC/鉴权头，维持同源断言、流式有界响应读取与 `data` 信封解包。
+
+### 变更
+
+- 锁步切正自身版本为 `1.3.0`，包分类器由 `Development Status :: 4 - Beta` 升为 `Development Status :: 5 - Production/Stable`。
+- 全部 `tidaltolabs-*` 依赖（含 `[runtime]` optional dependency）对齐稳定版下界 `>=1.3.0,<2.0`，同步更新 `templates/Dockerfile.evolve` 默认版本参数。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 新增
