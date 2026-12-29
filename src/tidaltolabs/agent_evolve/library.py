@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
+from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS
+from tidaltolabs.agent_eval import sanitize_verdict_markers as _sanitize_verdict_markers
 
 AttributionStatus = Literal["helped", "hurt", "no_observed_effect", "confounded"]
 VALID_ATTRIBUTIONS: frozenset[str] = frozenset(
@@ -114,13 +116,28 @@ class ExperienceLibrary:
     避免随跨代积累无限膨胀挤占上下文预算。
     """
 
-    def __init__(self, root_dir: str | Path, runtime_key: str) -> None:
+    def __init__(
+        self,
+        root_dir: str | Path,
+        runtime_key: str,
+        *,
+        sanitize_verdict_markers: bool = True,
+        verdict_markers: tuple[str, ...] = DEFAULT_VERDICT_MARKERS,
+    ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.runtime_key = validate_runtime_key(runtime_key)
+        self.sanitize_verdict_markers = bool(sanitize_verdict_markers)
+        self.verdict_markers = tuple(verdict_markers)
         self.library_dir = self.root_dir / "persistent" / self.runtime_key / "library"
         self.library_dir.mkdir(parents=True, exist_ok=True)
         self._ckpt_domain_map: dict[str, str] = {}
         self._load_checkpoint_domain_index()
+
+    def _clean(self, text: str) -> str:
+        """按配置清洗裁决标记词，防止经验库与索引在下一轮证据树构建时触发泄密自锁。"""
+        if not self.sanitize_verdict_markers or not self.verdict_markers:
+            return text
+        return _sanitize_verdict_markers(text, self.verdict_markers)
 
     def _domain_dir(self, domain: str) -> Path:
         safe = _validate_domain(domain)
@@ -162,7 +179,9 @@ class ExperienceLibrary:
     def record_entry(self, entry: ExperienceEntry) -> Path:
         """写入一条经证据核实的四态因果反思记录，并重建轻量 `INDEX.md`。"""
         path = self._entries_file(entry.domain)
-        self._append_jsonl(path, entry.to_dict())
+        payload = entry.to_dict()
+        payload["summary"] = self._clean(str(payload["summary"]))
+        self._append_jsonl(path, payload)
         if entry.checkpoint_id:
             self._ckpt_domain_map[entry.checkpoint_id] = entry.domain
         self.rebuild_index()
@@ -188,7 +207,7 @@ class ExperienceLibrary:
                 "domain": domain,
                 "checkpoint_id": checkpoint_id,
                 "epoch_id": epoch_id,
-                "reason": reason.strip() or NO_ENTRY_SENTINEL,
+                "reason": self._clean(reason.strip() or NO_ENTRY_SENTINEL),
                 "created_at": _utc_now_iso(),
             },
         )
@@ -210,7 +229,7 @@ class ExperienceLibrary:
             checkpoint_id=checkpoint_id,
             domain=target_domain,
             approved=bool(approved),
-            note=note.strip(),
+            note=self._clean(note.strip()),
             reviewer=reviewer.strip() or "human",
         )
         self._append_jsonl(self._reviews_file(target_domain), review.to_dict())
@@ -279,14 +298,14 @@ class ExperienceLibrary:
             )
             lines.append("")
             for item in entries[-max_items_per_domain:]:
-                short_sum = str(item.get("summary", ""))[:100].replace("\n", " ")
+                short_sum = self._clean(str(item.get("summary", ""))).replace("\n", " ")[:100]
                 lines.append(
                     f"- [{item.get('attribution')}] `{item.get('checkpoint_id')}` "
                     f"({item.get('epoch_id')}, {item.get('dimension')}): {short_sum}"
                 )
             for rev in reviews[-max_items_per_domain:]:
                 tag = "APPROVED" if rev.get("approved") else "REJECTED"
-                short_note = str(rev.get("note", ""))[:100].replace("\n", " ")
+                short_note = self._clean(str(rev.get("note", ""))).replace("\n", " ")[:100]
                 lines.append(f"- [HUMAN:{tag}] `{rev.get('checkpoint_id')}`: {short_note}")
             lines.append("")
 

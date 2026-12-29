@@ -201,26 +201,11 @@ class ThreeSetEvaluation:
     avg_steps: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        """导出为 JSON 友好字典结构。"""
+        """导出为 JSON 友好字典结构（透传 `failure_breakdown` 与 `sample_notes`）。"""
         return {
-            "diag": {
-                "name": self.diag.name,
-                "pass_rate": self.diag.pass_rate,
-                "sample_size": self.diag.sample_size,
-                "passed_count": self.diag.passed_count,
-            },
-            "regression": {
-                "name": self.regression.name,
-                "pass_rate": self.regression.pass_rate,
-                "sample_size": self.regression.sample_size,
-                "passed_count": self.regression.passed_count,
-            },
-            "holdout": {
-                "name": self.holdout.name,
-                "pass_rate": self.holdout.pass_rate,
-                "sample_size": self.holdout.sample_size,
-                "passed_count": self.holdout.passed_count,
-            },
+            "diag": self.diag.to_dict(),
+            "regression": self.regression.to_dict(),
+            "holdout": self.holdout.to_dict(),
             "tool_error_rate": self.tool_error_rate,
             "avg_steps": self.avg_steps,
             "tokens_used": self.usage.total_tokens or (self.usage.prompt_tokens + self.usage.completion_tokens),

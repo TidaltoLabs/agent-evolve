@@ -1,5 +1,17 @@
 """`tidaltolabs-agent-evolve` 公开 API 导出入口（离线 Harness² 自进化引擎）。"""
 
+from tidaltolabs.agent_core.checkpoint import (
+    ReplayFixtureBuildResult,
+    TraceToReplayFixtureBuilder,
+)
+
+from tidaltolabs.agent_evolve._summary_helpers import (
+    build_token_breakdown,
+    build_unified_eval_summary,
+    format_failure_breakdown_markdown,
+    pick_best_candidate_eval,
+    summarize_proposal_outcome,
+)
 from tidaltolabs.agent_evolve.archive import (
     PAYLOAD_TOP_LEVEL,
     REQUIRED_ARCHIVE_DIRS,
@@ -41,6 +53,19 @@ from tidaltolabs.agent_evolve.library import (
     HumanReviewEntry,
     make_experience_entry,
 )
+from tidaltolabs.agent_evolve.llm_helpers import (
+    OpenAiCompatConfig,
+    OpenAiCompatEvolveClient,
+    OpenAiCompatResponse,
+)
+from tidaltolabs.agent_evolve.proposal_helpers import (
+    SharedDiagnosisProposalGenerator,
+    SurgicalEditResult,
+    SurgicalReplaceBlock,
+    apply_surgical_prompt_edits,
+    extract_json_object,
+    strip_think_blocks,
+)
 from tidaltolabs.agent_evolve.target import (
     EvolveTarget,
     ProbeResult,
@@ -51,7 +76,16 @@ from tidaltolabs.agent_evolve.target import (
     run_shadow_probe_tool_call,
     validate_tenant_scope,
 )
+from tidaltolabs.agent_evolve.trace_pool import (
+    CollectionDecision,
+    ThreeSetSplitResult,
+    TracePoolStore,
+    collect_with_backfill,
+    split_three_sets,
+)
 from tidaltolabs.agent_evolve.trace_source import (
+    DEFAULT_SENSITIVE_TRACE_KEYS,
+    SQL_BI_FORBIDDEN_TRACE_KEYS,
     AuthMode,
     FileTraceCursorStore,
     RestTraceSource,
@@ -80,7 +114,9 @@ __all__ = [
     "CheckpointArchiveError",
     "CheckpointArchiver",
     "CheckpointCommitResult",
+    "CollectionDecision",
     "ControlPlaneClientConfig",
+    "DEFAULT_SENSITIVE_TRACE_KEYS",
     "EpochGitWorkspace",
     "EpochResetResult",
     "EpochState",
@@ -98,6 +134,9 @@ __all__ = [
     "FileTraceCursorStore",
     "HumanReviewEntry",
     "NO_ENTRY_SENTINEL",
+    "OpenAiCompatConfig",
+    "OpenAiCompatEvolveClient",
+    "OpenAiCompatResponse",
     "PAYLOAD_TOP_LEVEL",
     "ProbeResult",
     "ProposalDimension",
@@ -106,23 +145,41 @@ __all__ = [
     "REQUIRED_ARCHIVE_DIRS",
     "REQUIRED_ARCHIVE_FILES",
     "REQUIRED_ARCHIVE_TOP_LEVEL",
+    "ReplayFixtureBuildResult",
     "RestCheckpointPublisher",
     "RestReviewFeedbackSyncer",
     "RestStageReporter",
     "RestTraceSource",
     "RestTraceSourceConfig",
     "ReviewSyncResult",
+    "SQL_BI_FORBIDDEN_TRACE_KEYS",
+    "SharedDiagnosisProposalGenerator",
     "StageReporter",
+    "SurgicalEditResult",
+    "SurgicalReplaceBlock",
     "ThreeSetEvaluation",
+    "ThreeSetSplitResult",
     "ToolContractSummary",
     "TraceCase",
     "TraceCursorStore",
     "TracePage",
+    "TracePoolStore",
+    "TraceToReplayFixtureBuilder",
     "VALID_ATTRIBUTIONS",
     "WorkerRunOutcome",
+    "apply_surgical_prompt_edits",
     "build_hmac_headers",
+    "build_token_breakdown",
+    "build_unified_eval_summary",
+    "collect_with_backfill",
     "compute_dataset_sha256",
+    "extract_json_object",
+    "format_failure_breakdown_markdown",
     "make_experience_entry",
+    "pick_best_candidate_eval",
     "run_shadow_probe_tool_call",
+    "split_three_sets",
+    "strip_think_blocks",
+    "summarize_proposal_outcome",
     "validate_tenant_scope",
 ]

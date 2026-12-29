@@ -17,6 +17,10 @@ import httpx
 from tidaltolabs.agent_core.checkpoint import validate_checkpoint_id, validate_runtime_key
 from tidaltolabs.agent_llm import BudgetExceededError, EvolveBudgetGuard
 
+from tidaltolabs.agent_evolve._summary_helpers import (
+    build_unified_eval_summary,
+    resolve_overfit_suspected,
+)
 from tidaltolabs.agent_evolve.control_plane import RestCheckpointPublisher, RestReviewFeedbackSyncer
 from tidaltolabs.agent_evolve.engine import EvolveEngine, EvolveResult
 from tidaltolabs.agent_evolve.epoch_git import EpochGitWorkspace
@@ -71,6 +75,10 @@ class EvolveStageEvent:
     archive_sha256: str | None = None
     eval_summary: dict[str, Any] | None = None
     tokens_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
     cost_usd: float = 0.0
     calls_used: int = 0
     checkpoint_id: str | None = None
@@ -101,6 +109,10 @@ class EvolveStageEvent:
             "eval_summary": dict(self.eval_summary) if self.eval_summary is not None else None,
             "stage": self.stage,
             "tokens_used": self.tokens_used,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
             "cost_usd": self.cost_usd,
             "calls_used": self.calls_used,
             "checkpoint_id": self.checkpoint_id,
@@ -322,6 +334,10 @@ class EvolveWorker:
                         **common_kwargs,
                         stage="failed",
                         tokens_used=snap.tokens_used,
+                        prompt_tokens=snap.prompt_tokens,
+                        completion_tokens=snap.completion_tokens,
+                        cached_tokens=snap.cached_tokens,
+                        reasoning_tokens=snap.reasoning_tokens,
                         cost_usd=snap.cost_usd,
                         calls_used=snap.calls_used,
                         prompt_chars=base_prompt_chars,
@@ -372,6 +388,10 @@ class EvolveWorker:
                     **common_kwargs,
                     stage="budget_exceeded",
                     tokens_used=snap.tokens_used,
+                    prompt_tokens=snap.prompt_tokens,
+                    completion_tokens=snap.completion_tokens,
+                    cached_tokens=snap.cached_tokens,
+                    reasoning_tokens=snap.reasoning_tokens,
                     cost_usd=snap.cost_usd,
                     calls_used=snap.calls_used,
                     prompt_chars=base_prompt_chars,
@@ -395,6 +415,10 @@ class EvolveWorker:
                     **common_kwargs,
                     stage="failed",
                     tokens_used=snap.tokens_used,
+                    prompt_tokens=snap.prompt_tokens,
+                    completion_tokens=snap.completion_tokens,
+                    cached_tokens=snap.cached_tokens,
+                    reasoning_tokens=snap.reasoning_tokens,
                     cost_usd=snap.cost_usd,
                     calls_used=snap.calls_used,
                     prompt_chars=base_prompt_chars,
@@ -411,39 +435,8 @@ class EvolveWorker:
             )
 
         selected_eval = result.selected_eval
-        eval_summary = selected_eval.to_dict()
-        winner_outcome = next(
-            (o for o in result.outcomes if o.proposal_id == result.selected_proposal_id),
-            None,
-        )
-        overfit_suspected: bool | None = None
-        if winner_outcome is not None and winner_outcome.gate_verdict is not None:
-            overfit_suspected = bool(winner_outcome.gate_verdict.overfit_suspected)
-            eval_summary["gate_verdict"] = winner_outcome.gate_verdict.to_dict()
-            # 门禁结果双写：保留嵌套 gate_verdict.passed 并同步写入顶层 gatePassed
-            eval_summary["gatePassed"] = bool(winner_outcome.gate_verdict.passed)
-        else:
-            # 候选因过拟合或未达门禁被拒（KEEP_BASE）时，终态事件仍须完整保留门禁结论
-            gated_pairs = [
-                (outcome, outcome.gate_verdict)
-                for outcome in result.outcomes
-                if outcome.gate_verdict is not None
-            ]
-            if gated_pairs:
-                overfit_pairs = [pair for pair in gated_pairs if pair[1].overfit_suspected]
-                overfit_suspected = bool(overfit_pairs)
-                rep_pool = overfit_pairs if overfit_pairs else gated_pairs
-                _, rep_verdict = max(
-                    rep_pool,
-                    key=lambda pair: (
-                        pair[1].deltas.get("holdout", 0.0),
-                        pair[1].deltas.get("diag", 0.0),
-                    ),
-                )
-                eval_summary["gate_verdict"] = rep_verdict.to_dict()
-                eval_summary["gatePassed"] = bool(rep_verdict.passed)
-            elif result.decision != "PROMOTE_CANDIDATE":
-                eval_summary["gatePassed"] = False
+        eval_summary = build_unified_eval_summary(result)
+        overfit_suspected = resolve_overfit_suspected(result)
 
         eff_bundle = result.selected_bundle or self.engine.target.base_bundle
         prompt_chars = _count_prompt_chars(eff_bundle.system_prompts)
@@ -488,6 +481,10 @@ class EvolveWorker:
                         archive_sha256=archive_sha256,
                         eval_summary=eval_summary,
                         tokens_used=snap.tokens_used,
+                        prompt_tokens=snap.prompt_tokens,
+                        completion_tokens=snap.completion_tokens,
+                        cached_tokens=snap.cached_tokens,
+                        reasoning_tokens=snap.reasoning_tokens,
                         cost_usd=snap.cost_usd,
                         calls_used=snap.calls_used,
                         error_message=f"checkpoint_register failed: {exc}",
@@ -518,6 +515,10 @@ class EvolveWorker:
                 **common_kwargs,
                 stage=final_stage,
                 tokens_used=snap.tokens_used,
+                prompt_tokens=snap.prompt_tokens,
+                completion_tokens=snap.completion_tokens,
+                cached_tokens=snap.cached_tokens,
+                reasoning_tokens=snap.reasoning_tokens,
                 cost_usd=snap.cost_usd,
                 calls_used=snap.calls_used,
                 checkpoint_id=result.checkpoint_id,

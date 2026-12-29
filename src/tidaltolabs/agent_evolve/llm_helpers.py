@@ -1,0 +1,348 @@
+"""零新增三方依赖的 OpenAI 兼容流式演进客户端（含 SSE 解析、预算预检与 504 单次降档）。"""
+
+from __future__ import annotations
+
+import codecs
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from tidaltolabs.agent_llm import EvolveBudgetGuard, TokenUsage
+
+from tidaltolabs.agent_evolve.trace_source import (
+    assert_same_origin,
+    validate_endpoint_path,
+    validate_internal_base_url,
+)
+
+
+def _as_non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    iv = int(value)
+    return iv if iv >= 0 else 0
+
+
+def _parse_token_usage(raw_usage: Mapping[str, Any] | None) -> TokenUsage:
+    """精准解析 OpenAI 兼容 `usage` 块（含 `cached_tokens` 与 `reasoning_tokens`）。"""
+    if not raw_usage:
+        return TokenUsage()
+    prompt_tokens = _as_non_negative_int(raw_usage.get("prompt_tokens"))
+    completion_tokens = _as_non_negative_int(raw_usage.get("completion_tokens"))
+    total_tokens = _as_non_negative_int(raw_usage.get("total_tokens"))
+    if total_tokens == 0 and (prompt_tokens > 0 or completion_tokens > 0):
+        total_tokens = prompt_tokens + completion_tokens
+
+    prompt_details = raw_usage.get("prompt_tokens_details")
+    cached_tokens = (
+        _as_non_negative_int(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, Mapping)
+        else 0
+    )
+    completion_details = raw_usage.get("completion_tokens_details")
+    reasoning_tokens = (
+        _as_non_negative_int(completion_details.get("reasoning_tokens"))
+        if isinstance(completion_details, Mapping)
+        else 0
+    )
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cached_tokens=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class OpenAiCompatConfig:
+    """OpenAI 兼容内部 LLM 端点配置（强制 SSRF / 同源与流式响应体积上限）。"""
+
+    base_url: str
+    model: str
+    api_key: str = field(default="", repr=False)
+    endpoint_path: str = "/v1/chat/completions"
+    allow_insecure_http: bool = False
+    reasoning_effort: str | None = None
+    downgrade_chain: tuple[str, ...] = ("xhigh", "high")
+    timeout_sec: float = 120.0
+    max_response_bytes: int = 16_777_216
+
+    def __post_init__(self) -> None:
+        validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
+        validate_endpoint_path(self.endpoint_path)
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValueError("OpenAiCompatConfig.model 不能为空")
+        if isinstance(self.timeout_sec, bool) or self.timeout_sec <= 0:
+            raise ValueError("OpenAiCompatConfig.timeout_sec 必须 > 0")
+        if isinstance(self.max_response_bytes, bool) or not isinstance(self.max_response_bytes, int):
+            raise ValueError("OpenAiCompatConfig.max_response_bytes 必须为整数")
+        if self.max_response_bytes < 1:
+            raise ValueError("OpenAiCompatConfig.max_response_bytes 必须 >= 1")
+
+
+@dataclass(frozen=True, kw_only=True)
+class OpenAiCompatResponse:
+    """流式 OpenAI 兼容调用汇总响应。"""
+
+    content: str
+    usage: TokenUsage
+    reasoning_effort_used: str | None = None
+    downgraded: bool = False
+    model: str | None = None
+
+
+class OpenAiCompatEvolveClient:
+    """面向离线演进引擎的 OpenAI 兼容流式客户端。
+
+    安全与可靠性保障：
+    - 构造时强制执行 `validate_internal_base_url` 与 `validate_endpoint_path`；
+    - 每次请求发送前执行 `assert_same_origin` 与可选 `budget_guard.assert_within_budget()`；
+    - 强制 `stream=True` 与 `stream_options={"include_usage": True}` 解析 SSE 帧，
+      严格限制累计响应字节 `<= max_response_bytes`；
+    - 遇 HTTP `504` 或 `httpx.TimeoutException` 时沿 `downgrade_chain` 执行单次降档重试；
+    - 响应完成后调用 `budget_guard.record(usage, charge_id=...)` 防止重复计费。
+    """
+
+    def __init__(
+        self,
+        config: OpenAiCompatConfig,
+        *,
+        budget_guard: EvolveBudgetGuard | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._base_origin = validate_internal_base_url(
+            config.base_url,
+            allow_insecure_http=config.allow_insecure_http,
+        )
+        self._endpoint_path = validate_endpoint_path(config.endpoint_path)
+        self.config = config
+        self._budget_guard = budget_guard
+        self._external_client = client
+
+    def __repr__(self) -> str:
+        return (
+            f"OpenAiCompatEvolveClient(base_url={self.config.base_url!r}, "
+            f"model={self.config.model!r}, endpoint_path={self._endpoint_path!r}, "
+            f"allow_insecure_http={self.config.allow_insecure_http!r})"
+        )
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+        }
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
+    def _next_downgrade_effort(self, current_effort: str | None) -> str | None:
+        if current_effort is None:
+            return None
+        chain = self.config.downgrade_chain
+        try:
+            idx = chain.index(current_effort)
+        except ValueError:
+            return None
+        if idx + 1 >= len(chain):
+            return None
+        return chain[idx + 1]
+
+    def _build_payload(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        effort: str | None,
+        temperature: float | None,
+        max_tokens: int | None,
+        extra_body: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = dict(extra_body) if extra_body is not None else {}
+        payload["model"] = self.config.model
+        payload["messages"] = [dict(m) for m in messages]
+        # 强制开启流式与 usage 回传，禁止 extra_body 覆盖关闭
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        else:
+            payload.pop("reasoning_effort", None)
+        return payload
+
+    def _handle_sse_line(
+        self,
+        line: str,
+        content_parts: list[str],
+        state: dict[str, Any],
+    ) -> bool:
+        """处理单行 SSE 文本；遇 `[DONE]` 返回 True 表示结束。"""
+        stripped = line.strip()
+        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+            return False
+        data_text = stripped[5:].strip()
+        if not data_text:
+            return False
+        if data_text == "[DONE]":
+            return True
+        try:
+            chunk_obj = json.loads(data_text)
+        except ValueError as exc:
+            raise ValueError(f"OpenAI 兼容 SSE 帧 JSON 解析失败: {exc}") from exc
+        if not isinstance(chunk_obj, Mapping):
+            return False
+        raw_model = chunk_obj.get("model")
+        if isinstance(raw_model, str) and raw_model:
+            state["model"] = raw_model
+        choices = chunk_obj.get("choices")
+        if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping):
+                delta = first.get("delta")
+                if isinstance(delta, Mapping):
+                    delta_content = delta.get("content")
+                    if isinstance(delta_content, str):
+                        content_parts.append(delta_content)
+        raw_usage = chunk_obj.get("usage")
+        if isinstance(raw_usage, Mapping):
+            state["usage"] = raw_usage
+        return False
+
+    async def _stream_once(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> tuple[str, TokenUsage, str | None, int | None]:
+        """发送单次流式请求；若遇 HTTP 504 返回 `(..., status_code=504)` 交由上层判定降档。"""
+        req = client.build_request("POST", self._endpoint_path, json=payload, headers=headers)
+        assert_same_origin(self._base_origin, req.url)
+        resp = await client.send(req, stream=True)
+        try:
+            if resp.status_code == 504:
+                return "", TokenUsage(), None, 504
+            if resp.status_code >= 400:
+                # 构造不含 Authorization 凭据头的错误对象
+                raise httpx.HTTPStatusError(
+                    f"OpenAI-compatible endpoint returned HTTP {resp.status_code}",
+                    request=httpx.Request(req.method, req.url),
+                    response=httpx.Response(resp.status_code),
+                )
+            content_parts: list[str] = []
+            state: dict[str, Any] = {"model": None, "usage": None}
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            buffer = ""
+            total_bytes = 0
+            done = False
+
+            async for raw_chunk in resp.aiter_bytes():
+                total_bytes += len(raw_chunk)
+                if total_bytes > self.config.max_response_bytes:
+                    raise ValueError(
+                        f"OpenAI-compatible SSE response exceeds max_response_bytes "
+                        f"({self.config.max_response_bytes})"
+                    )
+                buffer += decoder.decode(raw_chunk, final=False)
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    if self._handle_sse_line(line, content_parts, state):
+                        done = True
+                        break
+                if done:
+                    break
+
+            if not done:
+                buffer += decoder.decode(b"", final=True)
+                if buffer.strip():
+                    self._handle_sse_line(buffer, content_parts, state)
+
+            return (
+                "".join(content_parts),
+                _parse_token_usage(state["usage"]),
+                state["model"],
+                None,
+            )
+        finally:
+            await resp.aclose()
+
+    async def complete(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        charge_id: str | None = None,
+        cost_usd: float | None = None,
+        budget_guard: EvolveBudgetGuard | None = None,
+    ) -> OpenAiCompatResponse:
+        """执行流式补全（含预算预检、单次 `504`/超时降档与 `charge_id` 幂等记账）。"""
+        eff_guard = budget_guard if budget_guard is not None else self._budget_guard
+        current_effort = reasoning_effort if reasoning_effort is not None else self.config.reasoning_effort
+        downgraded = False
+        headers = self._build_headers()
+
+        async def _execute(client: httpx.AsyncClient) -> OpenAiCompatResponse:
+            nonlocal current_effort, downgraded
+            while True:
+                if eff_guard is not None:
+                    eff_guard.assert_within_budget()
+                payload = self._build_payload(
+                    messages,
+                    effort=current_effort,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    extra_body=extra_body,
+                )
+                try:
+                    content, usage, model_name, status_504 = await self._stream_once(client, payload, headers)
+                except httpx.TimeoutException:
+                    next_effort = self._next_downgrade_effort(current_effort) if not downgraded else None
+                    if next_effort is not None:
+                        current_effort = next_effort
+                        downgraded = True
+                        continue
+                    raise
+
+                if status_504 == 504:
+                    next_effort = self._next_downgrade_effort(current_effort) if not downgraded else None
+                    if next_effort is not None:
+                        current_effort = next_effort
+                        downgraded = True
+                        continue
+                    raise httpx.HTTPStatusError(
+                        "OpenAI-compatible endpoint returned HTTP 504",
+                        request=httpx.Request("POST", self._base_origin.copy_with(path=self._endpoint_path)),
+                        response=httpx.Response(504),
+                    )
+
+                if eff_guard is not None:
+                    eff_guard.record(usage, cost_usd=cost_usd, calls=1, charge_id=charge_id)
+                return OpenAiCompatResponse(
+                    content=content,
+                    usage=usage,
+                    reasoning_effort_used=current_effort,
+                    downgraded=downgraded,
+                    model=model_name,
+                )
+
+        if self._external_client is not None:
+            return await _execute(self._external_client)
+        async with httpx.AsyncClient(
+            base_url=self.config.base_url,
+            timeout=self.config.timeout_sec,
+        ) as client:
+            return await _execute(client)
+
+
+__all__ = [
+    "OpenAiCompatConfig",
+    "OpenAiCompatEvolveClient",
+    "OpenAiCompatResponse",
+]

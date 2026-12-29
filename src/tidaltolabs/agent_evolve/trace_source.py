@@ -25,6 +25,27 @@ from tidaltolabs.agent_evolve.target import TraceCase, validate_tenant_scope
 AuthMode = Literal["bearer", "hmac"]
 SleepFn = Callable[[float], Awaitable[None]]
 
+DEFAULT_SENSITIVE_TRACE_KEYS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "authorization",
+    "cookie",
+    "credential",
+)
+SQL_BI_FORBIDDEN_TRACE_KEYS: tuple[str, ...] = (
+    *DEFAULT_SENSITIVE_TRACE_KEYS,
+    "sql",
+    "sql_text",
+    "sql_content",
+    "rows",
+    "raw_rows",
+)
+
 _METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "metadata",
@@ -622,9 +643,11 @@ class RestTraceSource:
 
 __all__ = [
     "AuthMode",
+    "DEFAULT_SENSITIVE_TRACE_KEYS",
     "FileTraceCursorStore",
     "RestTraceSource",
     "RestTraceSourceConfig",
+    "SQL_BI_FORBIDDEN_TRACE_KEYS",
     "TraceCursorStore",
     "TracePage",
     "assert_same_origin",

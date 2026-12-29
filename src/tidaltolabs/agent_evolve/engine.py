@@ -36,6 +36,10 @@ from tidaltolabs.agent_eval import (
 )
 from tidaltolabs.agent_llm import BudgetSnapshot, EvolveBudgetGuard, TokenUsage
 
+from tidaltolabs.agent_evolve._summary_helpers import (
+    build_archive_payloads,
+    pick_best_candidate_eval,
+)
 from tidaltolabs.agent_evolve.archive import ArchivePackResult, CheckpointArchiver
 from tidaltolabs.agent_evolve.epoch_git import CheckpointCommitResult, EpochGitWorkspace
 from tidaltolabs.agent_evolve.library import (
@@ -80,9 +84,16 @@ class EvolveConfig:
     replay_fixture: ToolReplayFixture | None = None
     replay_on_miss: ReplayMissPolicy = "fail_closed"
     replay_ignore_keys: tuple[str, ...] = ()
+    proposal_concurrency: int = 2
 
     def __post_init__(self) -> None:
         validate_tenant_scope(self.tenant_scope)
+        if (
+            isinstance(self.proposal_concurrency, bool)
+            or not isinstance(self.proposal_concurrency, int)
+            or self.proposal_concurrency < 1
+        ):
+            raise ValueError("proposal_concurrency 必须为 >= 1 的整数")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,6 +141,7 @@ class EvolveResult:
     baseline_eval: ThreeSetEvaluation
     selected_eval: ThreeSetEvaluation
     budget_snapshot: BudgetSnapshot
+    best_candidate_eval: ThreeSetEvaluation | None = None
     archive_result: ArchivePackResult | None = None
     commit_result: CheckpointCommitResult | None = None
     evidence_dir: Path | None = None
@@ -180,9 +192,10 @@ class EvolveEngine:
         self.generator = generator
         self.config = config or EvolveConfig()
         self.gate = ThreeSetGate(self.config.gate_config)
+        self._verdict_markers = (*DEFAULT_VERDICT_MARKERS, *self.config.extra_verdict_markers)
         self.archiver = CheckpointArchiver(
             leak_globs=self.target.surface_spec.leak_globs,
-            verdict_markers=(*DEFAULT_VERDICT_MARKERS, *self.config.extra_verdict_markers),
+            verdict_markers=self._verdict_markers,
         )
 
     def _assert_safe_removable_dir(self, path: Path, *, expected_parent: Path | None = None, label: str) -> Path:
@@ -461,8 +474,11 @@ class EvolveEngine:
         checkpoint: HarnessCheckpoint,
         proposal: EvolveProposal,
         outcome: ProposalOutcome,
+        outcomes: Sequence[ProposalOutcome],
         baseline_eval: ThreeSetEvaluation,
         selected_eval: ThreeSetEvaluation,
+        best_candidate_eval: ThreeSetEvaluation | None,
+        budget_snapshot: BudgetSnapshot,
         output_path: Path,
         epoch_id: str,
     ) -> ArchivePackResult:
@@ -514,33 +530,26 @@ class EvolveEngine:
                 encoding="utf-8",
             )
 
-            assert outcome.gate_verdict is not None
-            eval_report: dict[str, Any] = {
-                "decision": "PROMOTE_CANDIDATE",
-                "baseline": baseline_eval.to_dict(),
-                "candidate": selected_eval.to_dict(),
-                "gate_verdict": outcome.gate_verdict.to_dict(),
-                "shadow_interceptions": len(outcome.shadow_records),
-                "retried_validation": outcome.retried_validation,
-            }
+            eval_report, evidence_text = build_archive_payloads(
+                checkpoint_id=checkpoint.checkpoint_id,
+                runtime_key=self.target.runtime_key,
+                epoch_id=epoch_id,
+                dimension=proposal.dimension,
+                proposal_id=proposal.proposal_id,
+                rationale=proposal.rationale,
+                outcome=outcome,
+                outcomes=outcomes,
+                baseline_eval=baseline_eval,
+                selected_eval=selected_eval,
+                best_candidate_eval=best_candidate_eval,
+                budget_snapshot=budget_snapshot,
+                markers=self._verdict_markers,
+            )
             (staging_root / "eval_report.json").write_text(
                 json.dumps(eval_report, ensure_ascii=False, sort_keys=True, indent=2),
                 encoding="utf-8",
             )
-
-            evidence_lines = [
-                f"# Checkpoint `{checkpoint.checkpoint_id}` 演进证据摘要",
-                "",
-                f"- 运行时：`{self.target.runtime_key}`",
-                f"- 世代：`{epoch_id}`",
-                f"- 维度：`{proposal.dimension}`（提案 `{proposal.proposal_id}`）",
-                f"- 理由：{proposal.rationale or '无'}",
-                f"- 影子拦截次数：{len(outcome.shadow_records)}",
-                "",
-                outcome.gate_verdict.to_markdown(),
-                "",
-            ]
-            (staging_root / "EVIDENCE.md").write_text("\n".join(evidence_lines), encoding="utf-8")
+            (staging_root / "EVIDENCE.md").write_text(evidence_text, encoding="utf-8")
 
             return self.archiver.pack(staging_root, resolved_output)
         finally:
@@ -596,27 +605,28 @@ class EvolveEngine:
         budget.record(baseline_eval.usage, cost_usd=baseline_eval.cost_usd, calls=1)
         base_sha = base_bundle.compute_content_sha256()
 
-        # 双维并发提案与验证：INV × DOM
-        results = await asyncio.gather(
-            self._evaluate_single_dimension(
-                "INV",
-                evidence_dir=target_evidence_dir,
-                base_bundle=base_bundle,
-                base_sha=base_sha,
-                cases=cases,
-                baseline_eval=baseline_eval,
-                budget=budget,
-            ),
-            self._evaluate_single_dimension(
-                "DOM",
-                evidence_dir=target_evidence_dir,
-                base_bundle=base_bundle,
-                base_sha=base_sha,
-                cases=cases,
-                baseline_eval=baseline_eval,
-                budget=budget,
-            ),
-        )
+        # 双维提案与验证：proposal_concurrency == 1 时严格按 INV -> DOM 串行，>= 2 时并发执行
+        dim_kwargs: dict[str, Any] = {
+            "evidence_dir": target_evidence_dir,
+            "base_bundle": base_bundle,
+            "base_sha": base_sha,
+            "cases": cases,
+            "baseline_eval": baseline_eval,
+            "budget": budget,
+        }
+        if self.config.proposal_concurrency == 1:
+            results = [
+                await self._evaluate_single_dimension("INV", **dim_kwargs),
+                await self._evaluate_single_dimension("DOM", **dim_kwargs),
+            ]
+        else:
+            semaphore = asyncio.Semaphore(self.config.proposal_concurrency)
+
+            async def _run_dim(dim: ProposalDimension) -> tuple[ProposalOutcome | None, EvolveProposal | None]:
+                async with semaphore:
+                    return await self._evaluate_single_dimension(dim, **dim_kwargs)
+
+            results = list(await asyncio.gather(_run_dim("INV"), _run_dim("DOM")))
 
         outcomes: list[ProposalOutcome] = []
         proposal_map: dict[str, EvolveProposal] = {}
@@ -626,12 +636,13 @@ class EvolveEngine:
             if prop is not None:
                 proposal_map[prop.proposal_id] = prop
 
+        best_candidate_eval = pick_best_candidate_eval(outcomes)
         total_shadows = sum(len(o.shadow_records) for o in outcomes)
         accepted = [
             o for o in outcomes if o.status == "accepted" and o.evaluation is not None and o.gate_verdict is not None
         ]
 
-        # 无达标候选：KEEP_BASE 是一等合法收敛决策
+        # 无达标候选：KEEP_BASE 是一等合法收敛决策（selected_eval 仍维持 baseline_eval）
         if not accepted:
             self.library.record_no_entry(
                 domain=self.config.domain,
@@ -649,6 +660,7 @@ class EvolveEngine:
                 outcomes=tuple(outcomes),
                 baseline_eval=baseline_eval,
                 selected_eval=baseline_eval,
+                best_candidate_eval=best_candidate_eval,
                 budget_snapshot=budget.snapshot(),
                 evidence_dir=target_evidence_dir,
                 total_shadow_interceptions=total_shadows,
@@ -690,12 +702,16 @@ class EvolveEngine:
             archive_path.relative_to(archive_base)
         except ValueError as exc:
             raise ValueError(f"archive_path 逃逸 archive_dir 边界: {archive_path}") from exc
+        budget_snapshot = budget.snapshot()
         archive_result = self._build_and_pack_archive(
             checkpoint=checkpoint,
             proposal=winner_prop,
             outcome=winner,
+            outcomes=outcomes,
             baseline_eval=baseline_eval,
             selected_eval=winner.evaluation,
+            best_candidate_eval=best_candidate_eval,
+            budget_snapshot=budget_snapshot,
             output_path=archive_path,
             epoch_id=epoch_id,
         )
@@ -740,7 +756,8 @@ class EvolveEngine:
             outcomes=tuple(outcomes),
             baseline_eval=baseline_eval,
             selected_eval=winner.evaluation,
-            budget_snapshot=budget.snapshot(),
+            best_candidate_eval=best_candidate_eval,
+            budget_snapshot=budget_snapshot,
             archive_result=archive_result,
             commit_result=commit_result,
             evidence_dir=target_evidence_dir,
