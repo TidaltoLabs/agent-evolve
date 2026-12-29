@@ -16,4 +16,4 @@
 - `worker.py`：实现独立后台 `EvolveWorker`，支持阶段可观测回调/受鉴权 REST 上报及 `BudgetExceededError` 熔断标记 `budget_exceeded`。
 - `demo.py`：提供零模型凭据端到端演练入口 `python -m tidaltolabs.agent_evolve.demo`。
 - `templates/Dockerfile.evolve` 与 `templates/k8s-evolve-worker.yaml` 差分镜像及 K8s 部署参考模板。
-- `.github/workflows/ci.yml` 与 `.github/workflows/publish.yml` CI 与 PyPI OIDC 发布模板。
+- `.github/workflows/ci.yml`、`.github/workflows/release.yml` 与 `.github/scripts/release_check.py` CI、PyPI OIDC 发布、隔离冒烟及自动 GitHub Release 流水线。
