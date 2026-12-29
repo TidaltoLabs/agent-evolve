@@ -36,6 +36,15 @@ DEFAULT_SENSITIVE_TRACE_KEYS: tuple[str, ...] = (
     "authorization",
     "cookie",
     "credential",
+    "client_secret",
+    "private_key",
+    "x_api_key",
+    "set_cookie",
+    "id_token",
+    "auth_token",
+    "session_id",
+    "dsn",
+    "raw_token",
 )
 SQL_BI_FORBIDDEN_TRACE_KEYS: tuple[str, ...] = (
     *DEFAULT_SENSITIVE_TRACE_KEYS,

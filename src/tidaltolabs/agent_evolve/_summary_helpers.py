@@ -23,17 +23,76 @@ def build_token_breakdown(snapshot: BudgetSnapshot) -> dict[str, int]:
     }
 
 
-def summarize_proposal_outcome(outcome: ProposalOutcome) -> dict[str, Any]:
+def _sanitize_note_value(value: Any, markers: Sequence[str]) -> Any:
+    """递归清洗样本备注中的字符串值（保留字典结构键）。"""
+    if isinstance(value, str):
+        return sanitize_verdict_markers(value, markers=markers)
+    if isinstance(value, list):
+        return [_sanitize_note_value(item, markers) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_note_value(item, markers) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _sanitize_note_value(v, markers) for k, v in value.items()}
+    return value
+
+
+def _sanitize_three_set_dict(eval_dict: dict[str, Any], markers: Sequence[str]) -> dict[str, Any]:
+    """清洗三集评估字典中的动态文本与分类键（保留 `pass_rate` 等标准 Schema 键）。"""
+    out = dict(eval_dict)
+    for set_key in ("diag", "regression", "holdout"):
+        raw_set = out.get(set_key)
+        if not isinstance(raw_set, dict):
+            continue
+        cleaned_set = dict(raw_set)
+        if isinstance(cleaned_set.get("name"), str):
+            cleaned_set["name"] = sanitize_verdict_markers(cleaned_set["name"], markers=markers)
+        raw_fb = cleaned_set.get("failure_breakdown")
+        if isinstance(raw_fb, dict):
+            cleaned_set["failure_breakdown"] = {
+                sanitize_verdict_markers(str(k), markers=markers): v for k, v in raw_fb.items()
+            }
+        raw_notes = cleaned_set.get("sample_notes")
+        if isinstance(raw_notes, list):
+            cleaned_set["sample_notes"] = [_sanitize_note_value(note, markers) for note in raw_notes]
+        out[set_key] = cleaned_set
+    return out
+
+
+def _sanitize_verdict_dict(verdict_dict: dict[str, Any], markers: Sequence[str]) -> dict[str, Any]:
+    """清洗门禁裁决字典中的 `reasons` 文本列表。"""
+    out = dict(verdict_dict)
+    raw_reasons = out.get("reasons")
+    if isinstance(raw_reasons, list):
+        out["reasons"] = [sanitize_verdict_markers(str(r), markers=markers) for r in raw_reasons]
+    return out
+
+
+def summarize_proposal_outcome(
+    outcome: ProposalOutcome,
+    *,
+    markers: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """精简单条 `INV` / `DOM` 提案结果，供 `eval_summary` 与 `eval_report.json` 持久化展示。"""
+    validation_errors = (
+        [sanitize_verdict_markers(e, markers=markers) for e in outcome.validation_errors]
+        if markers
+        else list(outcome.validation_errors)
+    )
+    gate_dict = outcome.gate_verdict.to_dict() if outcome.gate_verdict is not None else None
+    if gate_dict is not None and markers:
+        gate_dict = _sanitize_verdict_dict(gate_dict, markers)
+    eval_dict = outcome.evaluation.to_dict() if outcome.evaluation is not None else None
+    if eval_dict is not None and markers:
+        eval_dict = _sanitize_three_set_dict(eval_dict, markers)
     return {
         "proposal_id": outcome.proposal_id,
         "dimension": outcome.dimension,
         "status": outcome.status,
         "retried_validation": outcome.retried_validation,
-        "validation_errors": list(outcome.validation_errors),
+        "validation_errors": validation_errors,
         "shadow_interceptions": len(outcome.shadow_records),
-        "gate_verdict": outcome.gate_verdict.to_dict() if outcome.gate_verdict is not None else None,
-        "eval": outcome.evaluation.to_dict() if outcome.evaluation is not None else None,
+        "gate_verdict": gate_dict,
+        "eval": eval_dict,
     }
 
 
@@ -170,29 +229,38 @@ def build_archive_payloads(
     budget_snapshot: BudgetSnapshot,
     markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
 ) -> tuple[dict[str, Any], str]:
-    """构建归档内 `eval_report.json` 字典与经清洗的 `EVIDENCE.md` 文本。"""
+    """构建归档内经清洗的 `eval_report.json` 字典与 `EVIDENCE.md` 文本。"""
     assert outcome.gate_verdict is not None
+
+    def _clean(raw: str) -> str:
+        return sanitize_verdict_markers(raw, markers=markers)
+
     eval_report: dict[str, Any] = {
         "decision": "PROMOTE_CANDIDATE",
-        "baseline": baseline_eval.to_dict(),
-        "candidate": selected_eval.to_dict(),
-        "best_candidate": best_candidate_eval.to_dict() if best_candidate_eval is not None else None,
-        "outcomes": [summarize_proposal_outcome(o) for o in outcomes],
+        "baseline": _sanitize_three_set_dict(baseline_eval.to_dict(), markers),
+        "candidate": _sanitize_three_set_dict(selected_eval.to_dict(), markers),
+        "best_candidate": (
+            _sanitize_three_set_dict(best_candidate_eval.to_dict(), markers)
+            if best_candidate_eval is not None
+            else None
+        ),
+        "outcomes": [summarize_proposal_outcome(o, markers=markers) for o in outcomes],
         "token_breakdown": build_token_breakdown(budget_snapshot),
-        "gate_verdict": outcome.gate_verdict.to_dict(),
+        "gate_verdict": _sanitize_verdict_dict(outcome.gate_verdict.to_dict(), markers),
         "shadow_interceptions": len(outcome.shadow_records),
         "retried_validation": outcome.retried_validation,
     }
+    cleaned_rationale = _clean(rationale) if rationale else "无"
     evidence_lines = [
-        f"# Checkpoint `{checkpoint_id}` 演进证据摘要",
+        f"# Checkpoint `{_clean(checkpoint_id)}` 演进证据摘要",
         "",
-        f"- 运行时：`{runtime_key}`",
-        f"- 世代：`{epoch_id}`",
-        f"- 维度：`{dimension}`（提案 `{proposal_id}`）",
-        f"- 理由：{rationale or '无'}",
+        f"- 运行时：`{_clean(runtime_key)}`",
+        f"- 世代：`{_clean(epoch_id)}`",
+        f"- 维度：`{_clean(dimension)}`（提案 `{_clean(proposal_id)}`）",
+        f"- 理由：{cleaned_rationale}",
         f"- 影子拦截次数：{len(outcome.shadow_records)}",
         "",
-        outcome.gate_verdict.to_markdown(),
+        _clean(outcome.gate_verdict.to_markdown()),
         "",
     ]
     evidence_lines.extend(format_failure_breakdown_markdown("基线", baseline_eval, markers=markers))

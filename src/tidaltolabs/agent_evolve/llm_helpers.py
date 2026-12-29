@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -75,8 +76,13 @@ class OpenAiCompatConfig:
         validate_endpoint_path(self.endpoint_path)
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("OpenAiCompatConfig.model 不能为空")
-        if isinstance(self.timeout_sec, bool) or self.timeout_sec <= 0:
-            raise ValueError("OpenAiCompatConfig.timeout_sec 必须 > 0")
+        if (
+            isinstance(self.timeout_sec, bool)
+            or not isinstance(self.timeout_sec, (int, float))
+            or not math.isfinite(self.timeout_sec)
+            or self.timeout_sec <= 0
+        ):
+            raise ValueError("OpenAiCompatConfig.timeout_sec 必须为有限且 > 0 的数值")
         if isinstance(self.max_response_bytes, bool) or not isinstance(self.max_response_bytes, int):
             raise ValueError("OpenAiCompatConfig.max_response_bytes 必须为整数")
         if self.max_response_bytes < 1:
@@ -92,6 +98,15 @@ class OpenAiCompatResponse:
     reasoning_effort_used: str | None = None
     downgraded: bool = False
     model: str | None = None
+
+
+class _StreamAttemptError(Exception):
+    """包装单次流式超时异常，携带断流前已接收的局部 Token 用量。"""
+
+    def __init__(self, original: httpx.TimeoutException, partial_usage: TokenUsage) -> None:
+        super().__init__(str(original))
+        self.original = original
+        self.partial_usage = partial_usage
 
 
 class OpenAiCompatEvolveClient:
@@ -128,6 +143,16 @@ class OpenAiCompatEvolveClient:
             f"model={self.config.model!r}, endpoint_path={self._endpoint_path!r}, "
             f"allow_insecure_http={self.config.allow_insecure_http!r})"
         )
+
+    @staticmethod
+    def _attempt_charge_id(charge_id: str | None, attempt_idx: int) -> str | None:
+        """为失败重试尝试生成独立 attempt 级 `charge_id`，防漏计亦防重放双计。"""
+        if charge_id is None:
+            return None
+        stripped = charge_id.strip()
+        if not stripped:
+            return None
+        return f"{stripped}:attempt{attempt_idx}"
 
     def _build_headers(self) -> dict[str, str]:
         headers = {
@@ -210,7 +235,19 @@ class OpenAiCompatEvolveClient:
                         content_parts.append(delta_content)
         raw_usage = chunk_obj.get("usage")
         if isinstance(raw_usage, Mapping):
-            state["usage"] = raw_usage
+            prev = state["usage"]
+            if isinstance(prev, dict):
+                for key, val in raw_usage.items():
+                    if isinstance(val, Mapping) and isinstance(prev.get(key), dict):
+                        merged_sub = dict(prev[key])
+                        merged_sub.update(val)
+                        prev[key] = merged_sub
+                    else:
+                        prev[key] = dict(val) if isinstance(val, Mapping) else val
+            else:
+                state["usage"] = {
+                    key: (dict(val) if isinstance(val, Mapping) else val) for key, val in raw_usage.items()
+                }
         return False
 
     async def _stream_once(
@@ -222,8 +259,21 @@ class OpenAiCompatEvolveClient:
         """发送单次流式请求；若遇 HTTP 504 返回 `(..., status_code=504)` 交由上层判定降档。"""
         req = client.build_request("POST", self._endpoint_path, json=payload, headers=headers)
         assert_same_origin(self._base_origin, req.url)
-        resp = await client.send(req, stream=True)
         try:
+            resp = await client.send(req, stream=True, follow_redirects=False)
+        except httpx.TimeoutException as exc:
+            raise _StreamAttemptError(exc, TokenUsage()) from exc
+        try:
+            assert_same_origin(self._base_origin, resp.url)
+            if 300 <= resp.status_code < 400:
+                location = resp.headers.get("location")
+                if location:
+                    assert_same_origin(self._base_origin, resp.url.join(location))
+                raise httpx.HTTPStatusError(
+                    f"OpenAI-compatible endpoint redirect rejected (HTTP {resp.status_code})",
+                    request=httpx.Request(req.method, req.url),
+                    response=httpx.Response(resp.status_code),
+                )
             if resp.status_code == 504:
                 return "", TokenUsage(), None, 504
             if resp.status_code >= 400:
@@ -240,26 +290,36 @@ class OpenAiCompatEvolveClient:
             total_bytes = 0
             done = False
 
-            async for raw_chunk in resp.aiter_bytes():
-                total_bytes += len(raw_chunk)
-                if total_bytes > self.config.max_response_bytes:
-                    raise ValueError(
-                        f"OpenAI-compatible SSE response exceeds max_response_bytes "
-                        f"({self.config.max_response_bytes})"
-                    )
-                buffer += decoder.decode(raw_chunk, final=False)
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    if self._handle_sse_line(line, content_parts, state):
-                        done = True
+            try:
+                async for raw_chunk in resp.aiter_bytes():
+                    total_bytes += len(raw_chunk)
+                    if total_bytes > self.config.max_response_bytes:
+                        raise ValueError(
+                            f"OpenAI-compatible SSE response exceeds max_response_bytes "
+                            f"({self.config.max_response_bytes})"
+                        )
+                    buffer += decoder.decode(raw_chunk, final=False)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        if self._handle_sse_line(line, content_parts, state):
+                            done = True
+                            break
+                    if done:
                         break
-                if done:
-                    break
 
-            if not done:
-                buffer += decoder.decode(b"", final=True)
-                if buffer.strip():
-                    self._handle_sse_line(buffer, content_parts, state)
+                if not done:
+                    buffer += decoder.decode(b"", final=True)
+                    if buffer.strip():
+                        self._handle_sse_line(buffer, content_parts, state)
+            except httpx.TimeoutException as exc:
+                # 断流前尽力刷新缓冲区残帧，确保已到达的局部 usage 不被漏计
+                try:
+                    rem = buffer + decoder.decode(b"", final=True)
+                    if rem.strip():
+                        self._handle_sse_line(rem, content_parts, state)
+                except Exception:
+                    pass
+                raise _StreamAttemptError(exc, _parse_token_usage(state["usage"])) from exc
 
             return (
                 "".join(content_parts),
@@ -290,6 +350,7 @@ class OpenAiCompatEvolveClient:
 
         async def _execute(client: httpx.AsyncClient) -> OpenAiCompatResponse:
             nonlocal current_effort, downgraded
+            attempt_idx = 0
             while True:
                 if eff_guard is not None:
                     eff_guard.assert_within_budget()
@@ -302,19 +363,34 @@ class OpenAiCompatEvolveClient:
                 )
                 try:
                     content, usage, model_name, status_504 = await self._stream_once(client, payload, headers)
-                except httpx.TimeoutException:
+                except _StreamAttemptError as attempt_err:
+                    # 降档重试或最终抛错前先记入本轮已消耗的局部 usage 与 1 次调用；超预算立即熔断
+                    if eff_guard is not None:
+                        eff_guard.record(
+                            attempt_err.partial_usage,
+                            calls=1,
+                            charge_id=self._attempt_charge_id(charge_id, attempt_idx),
+                        )
                     next_effort = self._next_downgrade_effort(current_effort) if not downgraded else None
                     if next_effort is not None:
                         current_effort = next_effort
                         downgraded = True
+                        attempt_idx += 1
                         continue
-                    raise
+                    raise attempt_err.original from None
 
                 if status_504 == 504:
+                    if eff_guard is not None:
+                        eff_guard.record(
+                            TokenUsage(),
+                            calls=1,
+                            charge_id=self._attempt_charge_id(charge_id, attempt_idx),
+                        )
                     next_effort = self._next_downgrade_effort(current_effort) if not downgraded else None
                     if next_effort is not None:
                         current_effort = next_effort
                         downgraded = True
+                        attempt_idx += 1
                         continue
                     raise httpx.HTTPStatusError(
                         "OpenAI-compatible endpoint returned HTTP 504",
@@ -337,6 +413,7 @@ class OpenAiCompatEvolveClient:
         async with httpx.AsyncClient(
             base_url=self.config.base_url,
             timeout=self.config.timeout_sec,
+            follow_redirects=False,
         ) as client:
             return await _execute(client)
 

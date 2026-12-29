@@ -570,7 +570,8 @@ async def test_openai_compat_client_sse_downgrade_budget_and_limit() -> None:
     assert resp.usage.reasoning_tokens == 15
     assert resp.usage.cached_tokens == 20
     assert guard.snapshot().tokens_used == 140
-    assert guard.snapshot().calls_used == 1
+    # 首轮 HTTP 504 已按 attempt 级 charge_id（cid-1:attempt0）记 1 次调用，次轮成功记 cid-1，重复调用仍幂等去重
+    assert guard.snapshot().calls_used == 2
 
     # 连续 504 只执行单次降档重试（不继续降到第三档）
     efforts_504: list[str | None] = []

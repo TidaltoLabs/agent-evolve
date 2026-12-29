@@ -13,6 +13,9 @@ from typing import Any
 
 from tidaltolabs.agent_evolve.target import TraceCase
 
+# macOS 系统顶层软链白名单（/var -> /private/var、/tmp -> /private/tmp、/etc -> /private/etc）
+_SYSTEM_SYMLINK_DIRS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+
 
 def _validate_positive_int(value: int, *, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -53,11 +56,17 @@ class TracePoolStore:
         self._assert_no_symlink()
 
     def _assert_no_symlink(self) -> None:
-        """拒绝目标文件或其直接父目录为符号链接，防止写入逃逸。"""
-        if self.pool_path.is_symlink():
-            raise ValueError(f"trace pool 路径严禁为符号链接: {self.pool_path}")
-        if self.pool_path.parent.is_symlink():
-            raise ValueError(f"trace pool 父目录严禁为符号链接: {self.pool_path.parent}")
+        """拒绝目标文件或其任意非系统白名单祖先目录为符号链接，防止写入逃逸。"""
+        # 保留原始 `..` 分段与相对路径展开，避免 `resolve()` / `abspath()` 折叠掩盖祖先软链
+        anchored = self.pool_path if self.pool_path.is_absolute() else (Path(os.getcwd()) / self.pool_path)
+        parts = anchored.parts
+        for idx in range(1, len(parts) + 1):
+            candidate = Path(*parts[:idx])
+            if candidate.name == ".." or str(candidate) in _SYSTEM_SYMLINK_DIRS:
+                continue
+            if candidate.is_symlink():
+                kind = "路径" if idx == len(parts) else "祖先目录"
+                raise ValueError(f"trace pool {kind}严禁为符号链接: {candidate}")
 
     def load(self) -> list[TraceCase]:
         """从 JSONL 文件加载全部已落盘样本（文件不存在时返回空列表）。"""

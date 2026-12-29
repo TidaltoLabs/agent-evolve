@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -276,10 +278,68 @@ class ExperienceLibrary:
                 items.append(json.loads(line))
         return items
 
+    def _clean_json_value(self, value: Any) -> Any:
+        """递归清洗 JSON 对象中的字符串值与字典键，自愈存量旧行。"""
+        if isinstance(value, str):
+            return self._clean(value)
+        if isinstance(value, list):
+            return [self._clean_json_value(item) for item in value]
+        if isinstance(value, dict):
+            return {self._clean(str(k)): self._clean_json_value(v) for k, v in value.items()}
+        return value
+
+    def _heal_jsonl_file(self, path: Path) -> bool:
+        """逐行检测并原子重写包含裁决标记词的存量 JSONL 文件（含符号链接防护）。"""
+        if not self.sanitize_verdict_markers or not self.verdict_markers:
+            return False
+        if path.is_symlink():
+            raise ValueError(f"经验库 JSONL 文件严禁为符号链接: {path}")
+        if path.parent.is_symlink():
+            raise ValueError(f"经验库领域目录严禁为符号链接: {path.parent}")
+        if not path.is_file():
+            return False
+        path.resolve().relative_to(self.library_dir.resolve())
+
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        out_lines: list[str] = []
+        changed = False
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                cleaned_raw = self._clean(line)
+                if cleaned_raw != line:
+                    changed = True
+                out_lines.append(cleaned_raw)
+                continue
+            cleaned_item = self._clean_json_value(item)
+            if cleaned_item != item:
+                changed = True
+                out_lines.append(json.dumps(cleaned_item, ensure_ascii=False, sort_keys=True))
+            else:
+                out_lines.append(line)
+
+        if not changed:
+            return False
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".lib_heal_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                content = "\n".join(out_lines) + ("\n" if out_lines else "")
+                fh.write(content)
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return True
+
     def rebuild_index(self, *, max_items_per_domain: int = 8) -> Path:
-        """动态重建轻量摘要索引 `INDEX.md`（仅含统计与最近短摘要，按需下钻读取正文）。"""
+        """动态重建轻量摘要索引 `INDEX.md`（全字段清洗并原子自愈存量 JSONL）。"""
         lines: list[str] = [
-            f"# ExperienceLibrary 索引（`{self.runtime_key}`）",
+            f"# ExperienceLibrary 索引（`{self._clean(self.runtime_key)}`）",
             "",
             "> 本文件仅保存轻量摘要；完整证据与批注位于对应 `<domain>/entries.jsonl` 与 `human_reviews.jsonl`。",
             "",
@@ -288,29 +348,51 @@ class ExperienceLibrary:
         if not domains:
             lines.append("_暂无领域经验记录。_")
         for domain in domains:
+            raw_domain_dir = self.library_dir / _validate_domain(domain)
+            if raw_domain_dir.is_symlink():
+                raise ValueError(f"经验库领域目录严禁为符号链接: {raw_domain_dir}")
+            if self.sanitize_verdict_markers and self.verdict_markers:
+                for filename in ("entries.jsonl", "human_reviews.jsonl", "no_entry_log.jsonl"):
+                    self._heal_jsonl_file(raw_domain_dir / filename)
             entries = self.read_entries(domain)
             reviews = self.read_human_reviews(domain)
             no_entries = self.read_no_entry_records(domain)
             rejected_count = sum(1 for r in reviews if not r.get("approved"))
+            clean_domain = self._clean(domain)
             lines.append(
-                f"## {domain}（经验 {len(entries)} 条 / 人工批注 {len(reviews)} 条"
+                f"## {clean_domain}（经验 {len(entries)} 条 / 人工批注 {len(reviews)} 条"
                 f" / 驳回 {rejected_count} 次 / NO_ENTRY {len(no_entries)} 条）"
             )
             lines.append("")
             for item in entries[-max_items_per_domain:]:
+                clean_attr = self._clean(str(item.get("attribution", "")))
+                clean_ckpt = self._clean(str(item.get("checkpoint_id", "")))
+                clean_epoch = self._clean(str(item.get("epoch_id", "")))
+                clean_dim = self._clean(str(item.get("dimension", "")))
                 short_sum = self._clean(str(item.get("summary", ""))).replace("\n", " ")[:100]
                 lines.append(
-                    f"- [{item.get('attribution')}] `{item.get('checkpoint_id')}` "
-                    f"({item.get('epoch_id')}, {item.get('dimension')}): {short_sum}"
+                    f"- [{clean_attr}] `{clean_ckpt}` ({clean_epoch}, {clean_dim}): {short_sum}"
                 )
             for rev in reviews[-max_items_per_domain:]:
                 tag = "APPROVED" if rev.get("approved") else "REJECTED"
+                clean_ckpt = self._clean(str(rev.get("checkpoint_id", "")))
+                clean_reviewer = self._clean(str(rev.get("reviewer", "human")))
                 short_note = self._clean(str(rev.get("note", ""))).replace("\n", " ")[:100]
-                lines.append(f"- [HUMAN:{tag}] `{rev.get('checkpoint_id')}`: {short_note}")
+                lines.append(f"- [HUMAN:{tag}] `{clean_ckpt}` ({clean_reviewer}): {short_note}")
             lines.append("")
 
         index_path = self.library_dir / "INDEX.md"
-        index_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        if index_path.is_symlink():
+            raise ValueError(f"经验库索引文件严禁为符号链接: {index_path}")
+        fd, tmp_name = tempfile.mkstemp(prefix=".lib_index_", suffix=".tmp", dir=str(self.library_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines).rstrip() + "\n")
+            os.replace(tmp_path, index_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return index_path
 
     def snapshot_files(self) -> dict[str, bytes]:
