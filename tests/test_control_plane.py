@@ -8,6 +8,9 @@ import hmac
 import json
 import os
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
 
@@ -793,4 +796,274 @@ async def test_worker_rejected_overfit_preserves_verdict_and_eval_summary(tmp_pa
     assert final_ev.eval_summary["gate_verdict"]["passed"] is False
     assert final_ev.eval_summary["gate_verdict"]["overfit_suspected"] is True
     assert final_ev.eval_summary["gatePassed"] is False
+
+
+async def test_review_feedback_syncer_utc_cursor_comparison(tmp_path: Path) -> None:
+    """RestReviewFeedbackSyncer 应按 UTC aware datetime 比较跨时区游标，不可解析时回退字符串比较。"""
+    from tidaltolabs.agent_evolve.control_plane import _parse_utc_timestamp
+
+    assert _parse_utc_timestamp("2026-12-29T10:00:00+08:00") == datetime(2026, 12, 29, 2, 0, 0, tzinfo=timezone.utc)
+    assert _parse_utc_timestamp("2026-12-29T02:00:00Z") == datetime(2026, 12, 29, 2, 0, 0, tzinfo=timezone.utc)
+    assert _parse_utc_timestamp("2026-12-29T02:00:00z") == datetime(2026, 12, 29, 2, 0, 0, tzinfo=timezone.utc)
+    assert _parse_utc_timestamp("2026-12-29T02:00:00") == datetime(2026, 12, 29, 2, 0, 0, tzinfo=timezone.utc)
+    assert _parse_utc_timestamp("   ") is None
+    assert _parse_utc_timestamp("not-a-timestamp") is None
+
+    lib = ExperienceLibrary(tmp_path, "rt_tz")
+    cfg = ControlPlaneClientConfig(base_url="https://cp.internal", auth_token="tok-tz")
+
+    # 1. 10:00+08:00 (02:00Z) 不应误超 03:00Z
+    older_batch = [
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-tz-old",
+            "status": "approved",
+            "reviewedAt": "2026-12-29T10:00:00+08:00",
+        }
+    ]
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=older_batch)),
+    ) as client:
+        syncer = RestReviewFeedbackSyncer(
+            cfg,
+            lib,
+            runtime_key="rt_tz",
+            state_path=tmp_path / "tz_state_1.json",
+            client=client,
+        )
+        r1 = await syncer.sync(since="2026-12-29T03:00:00Z")
+        assert r1.applied_count == 1
+        assert r1.last_cursor == "2026-12-29T03:00:00Z"
+
+    # 2. 12:00+08:00 (04:00Z) 正确推进超过 03:00Z，且保留原始字符串；后续 03:30Z 不得回退
+    newer_batch = [
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-tz-new",
+            "status": "approved",
+            "reviewedAt": "2026-12-29T12:00:00+08:00",
+        },
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-tz-mid",
+            "status": "rejected",
+            "reviewedAt": "2026-12-29T03:30:00Z",
+        },
+    ]
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=newer_batch)),
+    ) as client:
+        syncer = RestReviewFeedbackSyncer(
+            cfg,
+            lib,
+            runtime_key="rt_tz",
+            state_path=tmp_path / "tz_state_2.json",
+            client=client,
+        )
+        r2 = await syncer.sync(since="2026-12-29T03:00:00Z")
+        assert r2.applied_count == 2
+        assert r2.last_cursor == "2026-12-29T12:00:00+08:00"
+
+    # 3. 不可解析时间格式回退字符串比较
+    fallback_batch = [
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-raw-low",
+            "status": "approved",
+            "reviewedAt": "cursor-000",
+        },
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-raw-high",
+            "status": "approved",
+            "reviewedAt": "cursor-002",
+        },
+    ]
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=fallback_batch)),
+    ) as client:
+        syncer = RestReviewFeedbackSyncer(
+            cfg,
+            lib,
+            runtime_key="rt_tz",
+            state_path=tmp_path / "tz_state_3.json",
+            client=client,
+        )
+        r3 = await syncer.sync(since="cursor-001")
+        assert r3.applied_count == 2
+        assert r3.last_cursor == "cursor-002"
+
+    # 4. 无时区时间字符串默认按 UTC 处理
+    naive_batch = [
+        {
+            "runtimeKey": "rt_tz",
+            "tenantScope": "global",
+            "checkpointId": "ckpt-naive",
+            "status": "approved",
+            "reviewedAt": "2026-12-29T05:00:00",
+        }
+    ]
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=naive_batch)),
+    ) as client:
+        syncer = RestReviewFeedbackSyncer(
+            cfg,
+            lib,
+            runtime_key="rt_tz",
+            state_path=tmp_path / "tz_state_4.json",
+            client=client,
+        )
+        r4 = await syncer.sync(since="2026-12-29T12:00:00+08:00")
+        assert r4.applied_count == 1
+        assert r4.last_cursor == "2026-12-29T05:00:00"
+
+
+def _parse_multipart_parts(req: httpx.Request) -> tuple[dict[str, bytes], dict[str, tuple[str | None, str, bytes]]]:
+    """解析 multipart/form-data 请求体为普通表单字段与文件字段映射。"""
+    content_type = req.headers.get("Content-Type", "")
+    assert content_type.startswith("multipart/form-data; boundary=")
+    raw_message = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + req.content
+    msg = BytesParser(policy=policy.default).parsebytes(raw_message)
+    fields: dict[str, bytes] = {}
+    files: dict[str, tuple[str | None, str, bytes]] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        filename = part.get_filename()
+        assert isinstance(name, str)
+        body = part.get_payload(decode=True)
+        assert isinstance(body, bytes)
+        if filename is not None:
+            files[name] = (filename, part.get_content_type(), body)
+        else:
+            fields[name] = body
+    return fields, files
+
+
+async def test_checkpoint_publisher_multipart_upload_and_validation(tmp_path: Path) -> None:
+    """RestCheckpointPublisher 在 multipart 模式下正确编码、保真 boundary、精确 HMAC 签名并兼容 data 信封。"""
+    archive_file = tmp_path / "ckpt-mp.tar.gz"
+    archive_bytes = b"\x1f\x8b\x08\x00multipart-binary-payload-\xff\x00\xfe"
+    archive_file.write_bytes(archive_bytes)
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    bundle = HarnessBundle(
+        system_prompts={"system_0": "multipart test"},
+        surface_paths=("surface/prompt.md",),
+        tool_refs=("read_kpi",),
+    )
+    expected_bundle_sha = hashlib.sha256(
+        canonical_json_dumps(bundle.to_dict()).encode("utf-8")
+    ).hexdigest()
+
+    ts = 1_700_000_789
+    seen_requests: list[tuple[dict[str, bytes], dict[str, tuple[str | None, str, bytes]]]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        assert req.method == "POST"
+        assert req.url.path == "/internal/evolve/checkpoints"
+        _verify_hmac(req, "mp-secret", "wk-mp", ts)
+        fields, files = _parse_multipart_parts(req)
+        seen_requests.append((fields, files))
+        payload = json.loads(fields["payload"].decode("utf-8"))
+        return httpx.Response(
+            201,
+            json={
+                "code": 0,
+                "data": {
+                    "checkpointId": payload["checkpointId"],
+                    "archiveUri": f"s3://mp/{payload['checkpointId']}.tar.gz",
+                    "archiveSha256": payload["archiveSha256"],
+                },
+            },
+        )
+
+    cfg = ControlPlaneClientConfig(
+        base_url="https://cp.internal",
+        auth_mode="hmac",
+        hmac_secret="mp-secret",
+        hmac_key_id="wk-mp",
+    )
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        pub = RestCheckpointPublisher(cfg, client=client, clock_fn=lambda: float(ts))
+
+        # 1. 非法 upload_mode 必须抛 ValueError
+        with pytest.raises(ValueError, match="upload_mode"):
+            await pub.register_checkpoint(
+                runtime_key="rt_mp",
+                checkpoint_id="ckpt-bad-mode",
+                bundle=bundle,
+                upload_mode="raw",  # type: ignore[arg-type]
+            )
+
+        # 2. multipart + 本地归档
+        res_with_file = await pub.register_checkpoint(
+            runtime_key="rt_mp",
+            checkpoint_id="ckpt-mp-1",
+            bundle=bundle,
+            archive_path=archive_file,
+            eval_summary={"gate_verdict": {"passed": True}},
+            upload_mode="multipart",
+        )
+        assert res_with_file["archiveUri"] == "s3://mp/ckpt-mp-1.tar.gz"
+        assert res_with_file["archiveSha256"] == archive_sha
+        fields1, files1 = seen_requests[0]
+        payload1 = json.loads(fields1["payload"].decode("utf-8"))
+        assert "archiveBase64" not in payload1
+        assert payload1["archiveSha256"] == archive_sha
+        assert payload1["contentSha256"] == expected_bundle_sha
+        assert payload1["evalSummary"]["gatePassed"] is True
+        assert "archive" in files1
+        filename1, content_type1, raw1 = files1["archive"]
+        assert filename1 == "ckpt-mp-1.tar.gz"
+        assert content_type1 == "application/gzip"
+        assert raw1 == archive_bytes
+
+        # 3. multipart 无本地归档（仅传 archive_uri）仍须保持 multipart/form-data
+        res_no_file = await pub.register_checkpoint(
+            runtime_key="rt_mp",
+            checkpoint_id="ckpt-mp-2",
+            bundle=bundle,
+            archive_uri="https://storage.internal/ckpt-mp-2.tar.gz",
+            archive_sha256=archive_sha,
+            upload_mode="multipart",
+        )
+        assert res_no_file["archiveUri"] == "s3://mp/ckpt-mp-2.tar.gz"
+        fields2, files2 = seen_requests[1]
+        payload2 = json.loads(fields2["payload"].decode("utf-8"))
+        assert "archiveBase64" not in payload2
+        assert payload2["archiveUri"] == "https://storage.internal/ckpt-mp-2.tar.gz"
+        assert payload2["archiveSha256"] == archive_sha
+        assert files2 == {}
+
+    # 4. multipart 下仍执行 max_response_bytes 上限校验
+    bounded_cfg = ControlPlaneClientConfig(
+        base_url="https://cp.internal",
+        auth_token="tok-bounded",
+        max_response_bytes=32,
+    )
+    async with httpx.AsyncClient(
+        base_url=bounded_cfg.base_url,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(201, json={"archiveUri": "x" * 128})),
+    ) as client:
+        pub = RestCheckpointPublisher(bounded_cfg, client=client)
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            await pub.register_checkpoint(
+                runtime_key="rt_mp",
+                checkpoint_id="ckpt-mp-big",
+                bundle=bundle,
+                archive_path=archive_file,
+                upload_mode="multipart",
+            )
 

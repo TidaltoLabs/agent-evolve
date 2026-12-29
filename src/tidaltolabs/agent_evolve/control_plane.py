@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +34,22 @@ from tidaltolabs.agent_evolve.trace_source import (
 
 _APPROVED_STATUSES: frozenset[str] = frozenset({"approved", "canary", "active"})
 _REJECTED_STATUSES: frozenset[str] = frozenset({"rejected"})
+
+
+def _parse_utc_timestamp(raw: str) -> datetime | None:
+    """将 ISO-8601 时间戳解析为 UTC aware datetime（兼容 Z / 偏移量，无时区默认 UTC）。"""
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _compute_bundle_sha256(bundle: Mapping[str, Any]) -> str:
@@ -205,8 +222,12 @@ class RestCheckpointPublisher:
         archive_uri: str | None = None,
         archive_sha256: str | None = None,
         status: Literal["draft", "eval_passed"] = "eval_passed",
+        upload_mode: Literal["base64", "multipart"] = "base64",
     ) -> dict[str, Any]:
         """构造对齐 `WorkerCheckpointRegisterBody` 的载荷并幂等注册候选 Checkpoint。"""
+        if upload_mode not in ("base64", "multipart"):
+            raise ValueError(f"upload_mode 仅支持 'base64' 或 'multipart'，实际为: {upload_mode!r}")
+
         clean_rk = validate_runtime_key(runtime_key)
         clean_cid = validate_checkpoint_id(checkpoint_id)
         clean_scope = validate_tenant_scope(tenant_scope)
@@ -224,6 +245,7 @@ class RestCheckpointPublisher:
             final_content_sha = computed_sha
 
         final_archive_sha = archive_sha256.strip().lower() if archive_sha256 else None
+        raw_archive: bytes | None = None
         archive_base64: str | None = None
         if archive_path is not None:
             path = Path(archive_path)
@@ -236,7 +258,8 @@ class RestCheckpointPublisher:
             if final_archive_sha is not None and final_archive_sha != computed_arch_sha:
                 raise ValueError("archive_sha256 与本地归档文件实际 SHA-256 不一致")
             final_archive_sha = computed_arch_sha
-            archive_base64 = base64.b64encode(raw_archive).decode("ascii")
+            if upload_mode == "base64":
+                archive_base64 = base64.b64encode(raw_archive).decode("ascii")
 
         payload: dict[str, Any] = {
             "runtimeKey": clean_rk,
@@ -253,21 +276,50 @@ class RestCheckpointPublisher:
             "evalSummary": _normalize_eval_summary(eval_summary),
             "archiveUri": archive_uri,
             "archiveSha256": final_archive_sha,
-            "archiveBase64": archive_base64,
             "status": status,
         }
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if upload_mode == "base64":
+            payload["archiveBase64"] = archive_base64
 
         endpoint = validate_endpoint_path(self.endpoint_path)
-        headers = self.config.build_headers(
-            method="POST",
-            path_with_query=endpoint,
-            body=body_bytes,
-            timestamp=int(self._clock_fn()),
-        )
 
         async def _send(client: httpx.AsyncClient) -> dict[str, Any]:
-            req = client.build_request("POST", endpoint, content=body_bytes, headers=headers)
+            if upload_mode == "multipart":
+                payload_json = json.dumps(payload, ensure_ascii=False)
+                if raw_archive is not None:
+                    tmp_req = client.build_request(
+                        "POST",
+                        endpoint,
+                        data={"payload": payload_json},
+                        files={"archive": (f"{clean_cid}.tar.gz", raw_archive, "application/gzip")},
+                    )
+                else:
+                    # 仅传 payload 字段时仍以 multipart/form-data 编码，避免退化为 form-urlencoded
+                    tmp_req = client.build_request(
+                        "POST",
+                        endpoint,
+                        files={"payload": (None, payload_json)},
+                    )
+                exact_body_bytes = tmp_req.read()
+                multipart_content_type = tmp_req.headers["Content-Type"]
+                headers = self.config.build_headers(
+                    method="POST",
+                    path_with_query=endpoint,
+                    body=exact_body_bytes,
+                    timestamp=int(self._clock_fn()),
+                )
+                # 保留 multipart 生成的 boundary Content-Type，严禁被 application/json 覆写
+                headers["Content-Type"] = multipart_content_type
+                req = client.build_request("POST", endpoint, content=exact_body_bytes, headers=headers)
+            else:
+                body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                headers = self.config.build_headers(
+                    method="POST",
+                    path_with_query=endpoint,
+                    body=body_bytes,
+                    timestamp=int(self._clock_fn()),
+                )
+                req = client.build_request("POST", endpoint, content=body_bytes, headers=headers)
             assert_same_origin(self._base_origin, req.url)
             resp = await client.send(req, stream=True)
             try:
@@ -475,6 +527,7 @@ class RestReviewFeedbackSyncer:
         applied = 0
         skipped = 0
         next_cursor = eff_since
+        next_cursor_dt = _parse_utc_timestamp(next_cursor) if next_cursor is not None else None
 
         for item in items:
             raw_rk = item.get("runtimeKey") or item.get("runtime_key")
@@ -496,8 +549,17 @@ class RestReviewFeedbackSyncer:
                 skipped += 1
                 continue
 
-            if next_cursor is None or reviewed_at > next_cursor:
+            reviewed_dt = _parse_utc_timestamp(reviewed_at)
+            if next_cursor is None:
                 next_cursor = reviewed_at
+                next_cursor_dt = reviewed_dt
+            elif reviewed_dt is not None and next_cursor_dt is not None:
+                if reviewed_dt > next_cursor_dt:
+                    next_cursor = reviewed_at
+                    next_cursor_dt = reviewed_dt
+            elif reviewed_at > next_cursor:
+                next_cursor = reviewed_at
+                next_cursor_dt = reviewed_dt
 
             dedup_key = _review_dedup_key(checkpoint_id, status, reviewed_at)
             if dedup_key in processed:
