@@ -18,7 +18,8 @@ RUN apt-get update \
 ENV EVOLVE_WORKSPACE_ROOT=/var/lib/agent-evolve
 RUN mkdir -p "${EVOLVE_WORKSPACE_ROOT}/epoch_git" \
              "${EVOLVE_WORKSPACE_ROOT}/archives" \
-             "${EVOLVE_WORKSPACE_ROOT}/persistent"
+             "${EVOLVE_WORKSPACE_ROOT}/persistent" \
+    && chown -R 65532:65532 "${EVOLVE_WORKSPACE_ROOT}"
 
 # 独立 Worker 运行时以非 root 身份执行，严禁与在线 Serving 共进程
 USER 65532:65532
