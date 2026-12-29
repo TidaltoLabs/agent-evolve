@@ -2,6 +2,18 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.3.2] - 2026-12-30
+
+### 修复（P0）
+- `extract_json_object` / `strip_think_blocks` 修复合法顶层或围栏 JSON 字符串内含 `<think>` 字面量时被误截断与吞字段问题；支持 `drop_unclosed=False`、自闭合 `<think/>` 零宽透传、排除 `<think-box>` 误匹配、属性引号内 `>` 与 `</think>` 安全跳过。
+- 重写为感知 `<think>`、CommonMark 非 JSON 围栏（含反引号长度配对与 info string 反引号拦截）与 JSON 字符串转义的线性扫描器；以 `_build_brace_match_map` 与 `poison_positions` + `bisect_right` 消除未闭合 `{` 与嵌套非法对象 `raw_decode` 的 `O(n²)` 退化，全部 JSON 解析捕获 `RecursionError` 转受控 `ValueError`。
+
+### 新增与加固（P1）
+- `OpenAiCompatConfig` 新增可选 `service_tier`；`OpenAiCompatResponse` 新增 `reasoning_content`、`finish_reason` 与 `is_length_truncated`，`_handle_sse_line` 同步聚合 `str`/`list` 片段并兼容非流式 `application/json` 容错（严守 `max_response_bytes`）。
+- `ProbeResult.replay_stats` 支持递归不可变冻结；仅在 `run_probe` 实际接受 `replay_interceptor` 形参且宿主未自填时自动回填；`sanitize_replay_stats` 执行严格白名单（`hit_rate ∈ [0,1]` 防溢出、`on_miss` 三值限定、`fixture_sha256` 64 位 hex 转小写、过滤后限 50 项、占位符不劈断、Markdown 防注入、丢弃未知键）；写入 `eval_summary`/`eval_report.json` 并在 `EVIDENCE.md` 追加 `## 离线录播回放统计` 小节。
+- 新增并导出 `NETWORK_PRIVACY_TRACE_KEYS`（不改动既有敏感键常量）。
+- 锁步对齐全部 5 条 `tidaltolabs-*` 依赖边界至 `>=1.3.2,<2.0` 及 `templates/Dockerfile.evolve` 默认版本至 `1.3.2`。
+
 ## [1.3.1] - 2026-12-30
 
 ### 新增
