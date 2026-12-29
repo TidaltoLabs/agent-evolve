@@ -323,6 +323,29 @@ async def test_engine_keep_base_and_worker_budget_exceeded(tmp_path: Path) -> No
     assert budget_out.final_stage == "budget_exceeded"
     assert budget_out.budget_exceeded is True
     assert reported[-1]["stage"] == "budget_exceeded"
+    assert reported[-1]["timestamp"] == reported[-1]["event_timestamp"]
+
+
+async def test_rest_stage_reporter_enforces_max_response_bytes() -> None:
+    """RestStageReporter 流式响应超出 max_response_bytes 时必须中止并抛 ValueError。"""
+    async with httpx.AsyncClient(
+        base_url="https://internal.test",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"x" * 128)),
+    ) as client:
+        reporter = RestStageReporter(
+            base_url="https://internal.test",
+            auth_token="tok",
+            max_response_bytes=32,
+            client=client,
+        )
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            await reporter(
+                EvolveStageEvent(
+                    evolve_run_id="r-big",
+                    runtime_key="rt_engine",
+                    stage="collecting",
+                )
+            )
 
 
 async def test_engine_and_worker_block_checkpoint_id_traversal(tmp_path: Path) -> None:
@@ -383,6 +406,8 @@ def test_rest_stage_reporter_ssrf_and_worker_cli(tmp_path: Path) -> None:
         )
     reporter = RestStageReporter(base_url="https://internal.svc", auth_token="secret-tok")
     assert "secret-tok" not in repr(reporter)
+    with pytest.raises(ValueError, match="max_response_bytes"):
+        RestStageReporter(base_url="https://internal.svc", auth_token="secret-tok", max_response_bytes=0)
 
     help_proc = subprocess.run(
         [sys.executable, "-m", "tidaltolabs.agent_evolve.worker", "--help"],

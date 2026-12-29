@@ -577,6 +577,8 @@ async def test_worker_full_bidirectional_control_plane_loop(tmp_path: Path) -> N
     assert registered_payloads[0]["tenantScope"] == "tenant_x"
     assert registered_payloads[0]["parentId"] == "ckpt-prev"
     assert registered_payloads[0]["archiveBase64"] is not None
+    assert registered_payloads[0]["evalSummary"]["gate_verdict"]["passed"] is True
+    assert registered_payloads[0]["evalSummary"]["gatePassed"] is True
 
     # 校验终态 EvolveStageEvent 所有新增字段完整填充
     final_ev = local_events[-1]
@@ -597,11 +599,14 @@ async def test_worker_full_bidirectional_control_plane_loop(tmp_path: Path) -> N
     assert final_ev.archive_uri == "s3://cp/rt_loop/ckpt-new.tar.gz"
     assert final_ev.archive_sha256 is not None and len(final_ev.archive_sha256) == 64
     assert final_ev.eval_summary is not None and "gate_verdict" in final_ev.eval_summary
+    assert final_ev.eval_summary["gatePassed"] is True
 
-    # REST 上报载荷应剔除 None 字段（如 collecting 阶段未生成的 diag_score），且终态保留完整得分
+    # REST 上报载荷应剔除 None 字段，同时保留 timestamp 与 event_timestamp 且终态保留完整得分
     assert "diag_score" not in reported_events[0]
     assert reported_events[-1]["diag_score"] == 1.0
     assert reported_events[-1]["archive_uri"] == "s3://cp/rt_loop/ckpt-new.tar.gz"
+    assert reported_events[-1]["timestamp"] == final_ev.timestamp
+    assert reported_events[-1]["event_timestamp"] == final_ev.timestamp
 
 
 async def test_worker_emits_failed_on_sync_and_register_errors(tmp_path: Path) -> None:
@@ -665,4 +670,127 @@ async def test_worker_emits_failed_on_sync_and_register_errors(tmp_path: Path) -
     assert out_pub_err.final_stage == "failed"
     assert out_pub_err.result is not None and out_pub_err.result.decision == "PROMOTE_CANDIDATE"
     assert out_pub_err.error_message is not None and "checkpoint_register failed" in out_pub_err.error_message
+
+
+async def test_checkpoint_publisher_unwraps_data_envelope_and_mirrors_gate_passed() -> None:
+    """RestCheckpointPublisher 应解包 `data` 信封并双写顶层 `gatePassed`。"""
+    bundle = HarnessBundle(
+        system_prompts={"system_0": "hello"},
+        surface_paths=("surface/prompt.md",),
+        tool_refs=("read_kpi",),
+    )
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _wrapped_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        return httpx.Response(
+            201,
+            json={
+                "code": 0,
+                "message": "ok",
+                "data": {
+                    "checkpointId": body["checkpointId"],
+                    "archiveUri": "s3://wrapped/ckpt-env.tar.gz",
+                    "archiveSha256": "a" * 64,
+                },
+            },
+        )
+
+    cfg = ControlPlaneClientConfig(base_url="https://cp.internal", auth_token="tok-env")
+    async with httpx.AsyncClient(
+        base_url=cfg.base_url,
+        transport=httpx.MockTransport(_wrapped_handler),
+    ) as client:
+        pub = RestCheckpointPublisher(cfg, client=client)
+        resp = await pub.register_checkpoint(
+            runtime_key="rt_env",
+            checkpoint_id="ckpt-env",
+            bundle=bundle,
+            eval_summary={"diag": {"pass_rate": 0.2}, "gate_verdict": {"passed": False}},
+        )
+
+    assert resp["archiveUri"] == "s3://wrapped/ckpt-env.tar.gz"
+    assert resp["archiveSha256"] == "a" * 64
+    assert seen_payloads[0]["evalSummary"]["gate_verdict"]["passed"] is False
+    assert seen_payloads[0]["evalSummary"]["gatePassed"] is False
+
+
+async def test_worker_rejected_overfit_preserves_verdict_and_eval_summary(tmp_path: Path) -> None:
+    """候选因过拟合被拒时，终态 EvolveStageEvent 仍须完整携带 overfit_suspected 与 gatePassed=False。"""
+
+    class _OverfitTarget(_FullLoopTarget):
+        async def evaluate_three_sets(
+            self,
+            bundle: HarnessBundle,
+            *,
+            diag_cases: Sequence[TraceCase],
+        ) -> ThreeSetEvaluation:
+            _ = diag_cases
+            if "overfit" in bundle.system_prompts["system_0"]:
+                # diag 大幅上涨而 holdout 下滑，触发过拟合判定
+                return ThreeSetEvaluation(
+                    diag=EvalSetSummary(name="diag", pass_rate=1.0, sample_size=10, passed_count=10),
+                    regression=EvalSetSummary(name="regression", pass_rate=1.0, sample_size=10, passed_count=10),
+                    holdout=EvalSetSummary(name="holdout", pass_rate=0.5, sample_size=10, passed_count=5),
+                    usage=TokenUsage(total_tokens=40),
+                    cost_usd=0.004,
+                )
+            return ThreeSetEvaluation(
+                diag=EvalSetSummary(name="diag", pass_rate=0.5, sample_size=10, passed_count=5),
+                regression=EvalSetSummary(name="regression", pass_rate=1.0, sample_size=10, passed_count=10),
+                holdout=EvalSetSummary(name="holdout", pass_rate=0.8, sample_size=10, passed_count=8),
+                usage=TokenUsage(total_tokens=30),
+                cost_usd=0.003,
+            )
+
+    class _OverfitGen:
+        async def generate(
+            self,
+            dimension: ProposalDimension,
+            *,
+            evidence_dir: Path,
+            base_bundle: HarnessBundle,
+            validation_feedback: tuple[str, ...] = (),
+            attempt: int = 0,
+        ) -> EvolveProposal | None:
+            _ = (evidence_dir, base_bundle, validation_feedback, attempt)
+            if dimension != "DOM":
+                return None
+            return EvolveProposal(
+                proposal_id="dom-overfit",
+                dimension="DOM",
+                bundle=HarnessBundle(
+                    system_prompts={"system_0": "overfit prompt read_kpi"},
+                    surface_paths=("surface/prompt.md",),
+                    tool_refs=("read_kpi",),
+                ),
+            )
+
+    target = _OverfitTarget()
+    ws = EpochGitWorkspace(tmp_path, target.runtime_key)
+    lib = ExperienceLibrary(tmp_path, target.runtime_key)
+    engine = EvolveEngine(
+        target,
+        ws,
+        lib,
+        _OverfitGen(),
+        config=EvolveConfig(gate_config=ThreeSetGateConfig(min_holdout_samples=10)),
+    )
+    events: list[EvolveStageEvent] = []
+    worker = EvolveWorker(engine, reporter=lambda e: events.append(e))
+    out = await worker.run(
+        evolve_run_id="run-overfit",
+        checkpoint_id="ckpt-overfit",
+        cases=[TraceCase(case_id="c1", runtime_key=target.runtime_key)],
+    )
+
+    assert out.final_stage == "rejected"
+    final_ev = events[-1]
+    assert final_ev.stage == "rejected"
+    assert final_ev.overfit_suspected is True
+    assert final_ev.eval_summary is not None
+    assert final_ev.eval_summary["gate_verdict"]["passed"] is False
+    assert final_ev.eval_summary["gate_verdict"]["overfit_suspected"] is True
+    assert final_ev.eval_summary["gatePassed"] is False
 

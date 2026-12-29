@@ -7,6 +7,9 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
+import re
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -39,6 +42,31 @@ _RESERVED_HEADER_NAMES: frozenset[str] = frozenset(
         "x-evolve-signature",
     }
 )
+# 用于拦截非规范 IPv4 字面量（十进制整数 / 十六进制 / 八进制分段，如 0xa9fea9fe、2852039166、0177.0.0.1）
+_NON_CANONICAL_IPV4_LABEL = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+# 用于大小写不敏感 + camelCase / PascalCase / kebab-case 分词归一化键名
+_CAMEL_BOUNDARY_ACRONYM = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_WORD = re.compile(r"([a-z0-9])([A-Z])")
+_NON_ALNUM_SEP = re.compile(r"[^a-zA-Z0-9]+")
+
+
+def _normalize_key_name(raw: str) -> str:
+    """将键名归一化为小写蛇形分词格式（兼容 camelCase、kebab-case 与大写形式）。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    text = _CAMEL_BOUNDARY_ACRONYM.sub(r"\1_\2", text)
+    text = _CAMEL_BOUNDARY_WORD.sub(r"\1_\2", text)
+    text = _NON_ALNUM_SEP.sub("_", text)
+    return text.strip("_").lower()
+
+
+def _is_non_canonical_ipv4_literal(host: str) -> bool:
+    """检测 inet_aton 风格的十六进制/八进制/十进制整数 IPv4 绕过字面量。"""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    return all(bool(part) and bool(_NON_CANONICAL_IPV4_LABEL.match(part)) for part in parts)
 
 
 def _has_control_char(text: str) -> bool:
@@ -68,6 +96,8 @@ def _is_metadata_or_disallowed_ip(host: str) -> str | None:
     try:
         addr = ipaddress.ip_address(raw_ip)
     except ValueError:
+        if _is_non_canonical_ipv4_literal(raw_ip):
+            return f"禁止使用非规范 IPv4 字面量（十进制/十六进制/八进制）: {host!r}"
         return None
     check_addr: ipaddress.IPv4Address | ipaddress.IPv6Address = addr
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
@@ -227,7 +257,7 @@ def _scan_forbidden_keys(
         for raw_key, child in value.items():
             key_str = str(raw_key)
             child_path = f"{field_path}.{key_str}"
-            if key_str.strip().lower() in forbidden:
+            if _normalize_key_name(key_str) in forbidden:
                 val_len = len(str(child)) if child is not None else 0
                 findings.append(
                     LeakageFinding(
@@ -265,8 +295,16 @@ class FileTraceCursorStore:
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
 
+    def _assert_no_symlink(self) -> None:
+        """拒绝目标文件或其直接父目录为符号链接，防止写入逃逸。"""
+        if self._path.is_symlink():
+            raise ValueError(f"cursor path 严禁为符号链接: {self._path}")
+        if self._path.parent.is_symlink():
+            raise ValueError(f"cursor 父目录严禁为符号链接: {self._path.parent}")
+
     def load_cursor(self, runtime_key: str, *, tenant_scope: str = "global") -> str | None:
         """读取指定 `(runtime_key, tenant_scope)` 的上次拉取游标。"""
+        self._assert_no_symlink()
         if not self._path.is_file():
             return None
         try:
@@ -280,7 +318,8 @@ class FileTraceCursorStore:
         return str(value) if isinstance(value, str) and value else None
 
     def save_cursor(self, runtime_key: str, cursor: str | None, *, tenant_scope: str = "global") -> None:
-        """原子更新指定 `(runtime_key, tenant_scope)` 的拉取游标。"""
+        """原子更新指定 `(runtime_key, tenant_scope)` 的拉取游标（防符号链接与并发截断）。"""
+        self._assert_no_symlink()
         key = _cursor_storage_key(runtime_key, tenant_scope)
         data: dict[str, str | None] = {}
         if self._path.is_file():
@@ -292,9 +331,20 @@ class FileTraceCursorStore:
                 data = {}
         data[key] = cursor
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8")
-        tmp.replace(self._path)
+        # mkstemp 避免可预测临时文件名与符号链接覆盖攻击
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".trace_cursor_",
+            suffix=".tmp",
+            dir=str(self._path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2))
+            os.replace(tmp_path, self._path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def build_hmac_headers(
@@ -452,7 +502,9 @@ class RestTraceSource:
         """执行入站 `LeakageTripwire`、`forbidden_keys` 敏感键拦截与运行时/租户归属校验。"""
         accepted: list[TraceCase] = []
         dropped = 0
-        forbidden = frozenset(k.strip().lower() for k in self.config.forbidden_keys if k and k.strip())
+        forbidden = frozenset(
+            norm for k in self.config.forbidden_keys if (norm := _normalize_key_name(k))
+        )
         for item in raw_items:
             if not isinstance(item, Mapping):
                 continue

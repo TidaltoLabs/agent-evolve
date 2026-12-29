@@ -279,7 +279,7 @@ async def test_rest_trace_source_ssrf_and_credential_hardening() -> None:
     assert "super-secret-bearer-token" not in rendered
     assert "super-secret-hmac-key" not in rendered
 
-    # 2. 拒绝明文非回环 http、云元数据与 userinfo
+    # 2. 拒绝明文非回环 http、云元数据、非规范 IPv4 字面量与 userinfo
     for bad_url in (
         "http://internal.svc",
         "https://169.254.169.254",
@@ -287,6 +287,12 @@ async def test_rest_trace_source_ssrf_and_credential_hardening() -> None:
         "https://metadata.google.internal",
         "https://user:pass@internal.svc",
         "ftp://internal.svc",
+        "https://0xa9fea9fe",
+        "https://2852039166",
+        "https://0177.0.0.1",
+        "https://0251.0376.0251.0376",
+        "https://169.254.43518",
+        "https://0x7f.0.0.1",
     ):
         with pytest.raises(ValueError):
             RestTraceSourceConfig(base_url=bad_url, runtime_key="rt1", auth_token="tok")
@@ -376,7 +382,7 @@ async def test_tenant_scope_cursor_isolation_and_forbidden_keys(tmp_path: Path) 
         with pytest.raises(ValueError):
             validate_tenant_scope(bad_scope)
 
-    # 2. 游标隔离与向后兼容
+    # 2. 游标隔离、向后兼容、无临时文件残留与符号链接拦截
     store = FileTraceCursorStore(tmp_path / "cursors.json")
     store.save_cursor("rt1", "cur-global")
     store.save_cursor("rt1", "cur-a", tenant_scope="tenant_a")
@@ -384,6 +390,30 @@ async def test_tenant_scope_cursor_isolation_and_forbidden_keys(tmp_path: Path) 
     assert store.load_cursor("rt1") == "cur-global"
     assert store.load_cursor("rt1", tenant_scope="tenant_a") == "cur-a"
     assert store.load_cursor("rt1", tenant_scope="tenant_b") == "cur-b"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 目标文件符号链接与父目录符号链接均须拒绝
+    import os
+
+    real_file = tmp_path / "real_cursors.json"
+    real_file.write_text("{}", encoding="utf-8")
+    sym_file = tmp_path / "sym_cursors.json"
+    os.symlink(real_file, sym_file)
+    sym_file_store = FileTraceCursorStore(sym_file)
+    with pytest.raises(ValueError, match="符号链接"):
+        sym_file_store.save_cursor("rt1", "x")
+    with pytest.raises(ValueError, match="符号链接"):
+        sym_file_store.load_cursor("rt1")
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    os.symlink(real_dir, sym_dir)
+    sym_dir_store = FileTraceCursorStore(sym_dir / "cursors.json")
+    with pytest.raises(ValueError, match="符号链接"):
+        sym_dir_store.save_cursor("rt1", "x")
+    with pytest.raises(ValueError, match="符号链接"):
+        sym_dir_store.load_cursor("rt1")
 
     # 3. 请求参数附带 tenant_scope 并拒绝跨租户样本
     seen_params: list[dict[str, str]] = []
@@ -463,6 +493,33 @@ async def test_tenant_scope_cursor_isolation_and_forbidden_keys(tmp_path: Path) 
         page = await src.fetch_page()
     assert [c.case_id for c in page.cases] == ["safe"]
     assert page.dropped_leaked_count == 1
+
+    # 5. forbidden_keys 大小写不敏感 + camelCase / kebab-case 分词归一化匹配
+    norm_fk_cfg = RestTraceSourceConfig(
+        base_url="https://internal.svc",
+        runtime_key="rt1",
+        auth_token="tok",
+        forbidden_keys=("raw_sql",),
+    )
+    for variant in ("rawSql", "raw-sql", "RAW_SQL", "RawSql"):
+        variant_payload = {
+            "items": [
+                {
+                    "case_id": f"leak-{variant}",
+                    "user_message": "query",
+                    "trajectory": [{"output": {variant: "SELECT * FROM secret_tbl"}}],
+                }
+            ]
+        }
+        async with httpx.AsyncClient(
+            base_url=norm_fk_cfg.base_url,
+            transport=httpx.MockTransport(lambda _r, p=variant_payload: httpx.Response(200, json=p)),
+        ) as client:
+            src = RestTraceSource(norm_fk_cfg, client=client)
+            with pytest.raises(LeakageError) as exc_info:
+                await src.fetch_page()
+        assert "secret_tbl" not in str(exc_info.value)
+        assert f"forbidden_key:{variant}" in str(exc_info.value)
 
 
 async def test_shadow_probe_with_replay_and_deny_policy() -> None:

@@ -126,6 +126,39 @@ class ControlPlaneClientConfig:
         return headers
 
 
+def _unwrap_checkpoint_response(parsed: Mapping[str, Any]) -> dict[str, Any]:
+    """兼容宿主 `response_wrapper` 将响应包裹在 `data` 信封中的情况。"""
+    data = parsed.get("data")
+    if isinstance(data, Mapping):
+        has_top_core = any(
+            k in parsed
+            for k in (
+                "archiveUri",
+                "archive_uri",
+                "archiveSha256",
+                "archive_sha256",
+                "checkpointId",
+                "checkpoint_id",
+            )
+        )
+        if not has_top_core:
+            return dict(data)
+    return dict(parsed)
+
+
+def _normalize_eval_summary(eval_summary: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """确保 `eval_summary` 中嵌套 `gate_verdict.passed` 与顶层 `gatePassed` 双写一致。"""
+    if eval_summary is None:
+        return None
+    normalized = dict(eval_summary)
+    gate_verdict = normalized.get("gate_verdict")
+    if "gatePassed" not in normalized and isinstance(gate_verdict, Mapping):
+        raw_passed = gate_verdict.get("passed")
+        if isinstance(raw_passed, bool):
+            normalized["gatePassed"] = raw_passed
+    return normalized
+
+
 class RestCheckpointPublisher:
     """向控制面 `POST /internal/evolve/checkpoints` 幂等注册候选 Checkpoint。"""
 
@@ -217,7 +250,7 @@ class RestCheckpointPublisher:
             "evolveRunId": evolve_run_id,
             "bundle": bundle_dict,
             "contentSha256": final_content_sha,
-            "evalSummary": dict(eval_summary) if eval_summary is not None else None,
+            "evalSummary": _normalize_eval_summary(eval_summary),
             "archiveUri": archive_uri,
             "archiveSha256": final_archive_sha,
             "archiveBase64": archive_base64,
@@ -256,7 +289,7 @@ class RestCheckpointPublisher:
                 return {}
             if not isinstance(parsed, Mapping):
                 raise ValueError("REST checkpoint publisher response must be a JSON object")
-            return dict(parsed)
+            return _unwrap_checkpoint_response(parsed)
 
         if self._client is not None:
             return await _send(self._client)

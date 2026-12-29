@@ -139,6 +139,7 @@ class RestStageReporter:
         endpoint_path: str = "/internal/evolve/runs",
         allow_insecure_http: bool = False,
         timeout_sec: float = 10.0,
+        max_response_bytes: int = 16_777_216,
         client: httpx.AsyncClient | None = None,
         clock_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -151,6 +152,9 @@ class RestStageReporter:
         self.endpoint_path = validate_endpoint_path(endpoint_path)
         self.allow_insecure_http = allow_insecure_http
         self.timeout_sec = timeout_sec
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes 必须 >= 1")
+        self.max_response_bytes = max_response_bytes
         self._client = client
         self._clock_fn = clock_fn
         if self.auth_mode == "bearer" and not self.auth_token.strip():
@@ -190,19 +194,32 @@ class RestStageReporter:
         endpoint = validate_endpoint_path(self.endpoint_path)
         # 移除 None 字段以兼容服务端非空默认字段（如 app_version/app_base_commit）校验
         raw_payload = {k: v for k, v in event.to_dict().items() if v is not None}
+        # 同步写入 timestamp 与 event_timestamp，确保新旧服务端均可正确锚定事件时间
+        if "timestamp" in raw_payload and "event_timestamp" not in raw_payload:
+            raw_payload["event_timestamp"] = raw_payload["timestamp"]
         body = json.dumps(raw_payload, ensure_ascii=False).encode("utf-8")
         headers = self._build_headers(endpoint, body)
 
         async def _send(client: httpx.AsyncClient) -> None:
             req = client.build_request("POST", endpoint, content=body, headers=headers)
             assert_same_origin(self._base_origin, req.url)
-            resp = await client.send(req)
-            if resp.status_code >= 400:
-                raise httpx.HTTPStatusError(
-                    f"REST stage reporter returned HTTP {resp.status_code}",
-                    request=httpx.Request(req.method, req.url),
-                    response=httpx.Response(resp.status_code),
-                )
+            resp = await client.send(req, stream=True)
+            try:
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"REST stage reporter returned HTTP {resp.status_code}",
+                        request=httpx.Request(req.method, req.url),
+                        response=httpx.Response(resp.status_code),
+                    )
+                total_bytes = 0
+                async for chunk in resp.aiter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > self.max_response_bytes:
+                        raise ValueError(
+                            f"REST stage reporter response exceeds max_response_bytes ({self.max_response_bytes})"
+                        )
+            finally:
+                await resp.aclose()
 
         if self._client is not None:
             await _send(self._client)
@@ -401,8 +418,32 @@ class EvolveWorker:
         )
         overfit_suspected: bool | None = None
         if winner_outcome is not None and winner_outcome.gate_verdict is not None:
-            overfit_suspected = winner_outcome.gate_verdict.overfit_suspected
+            overfit_suspected = bool(winner_outcome.gate_verdict.overfit_suspected)
             eval_summary["gate_verdict"] = winner_outcome.gate_verdict.to_dict()
+            # 门禁结果双写：保留嵌套 gate_verdict.passed 并同步写入顶层 gatePassed
+            eval_summary["gatePassed"] = bool(winner_outcome.gate_verdict.passed)
+        else:
+            # 候选因过拟合或未达门禁被拒（KEEP_BASE）时，终态事件仍须完整保留门禁结论
+            gated_pairs = [
+                (outcome, outcome.gate_verdict)
+                for outcome in result.outcomes
+                if outcome.gate_verdict is not None
+            ]
+            if gated_pairs:
+                overfit_pairs = [pair for pair in gated_pairs if pair[1].overfit_suspected]
+                overfit_suspected = bool(overfit_pairs)
+                rep_pool = overfit_pairs if overfit_pairs else gated_pairs
+                _, rep_verdict = max(
+                    rep_pool,
+                    key=lambda pair: (
+                        pair[1].deltas.get("holdout", 0.0),
+                        pair[1].deltas.get("diag", 0.0),
+                    ),
+                )
+                eval_summary["gate_verdict"] = rep_verdict.to_dict()
+                eval_summary["gatePassed"] = bool(rep_verdict.passed)
+            elif result.decision != "PROMOTE_CANDIDATE":
+                eval_summary["gatePassed"] = False
 
         eff_bundle = result.selected_bundle or self.engine.target.base_bundle
         prompt_chars = _count_prompt_chars(eff_bundle.system_prompts)
