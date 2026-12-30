@@ -2,6 +2,12 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.5.1] - 2026-12-30
+
+### 变更
+- 本仓无破坏变更，随 `agent-kit v1.5.1` 锁步发版并对齐全部 5 条 `tidaltolabs-agent-*` 依赖边界（`protocol`、`llm`、`core`、`eval` 及 optional `runtime`）至 `>=1.5.1,<2.0`。
+- 同步更新 `src/tidaltolabs/agent_evolve/__init__.py` 与 `templates/Dockerfile.evolve` 默认版本至 `1.5.1`。
+
 ## [1.5.0] - 2026-12-30
 
 ### 新增与增强
