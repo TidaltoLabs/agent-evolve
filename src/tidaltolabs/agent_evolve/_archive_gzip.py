@@ -7,6 +7,8 @@ import zlib
 from collections.abc import Callable
 from typing import Any, BinaryIO
 
+_MAX_ZERO_OUTPUT_TRAILER_BYTES = 65536
+
 
 class StrictSingleGzipStream(io.RawIOBase):
     """基于 `zlib.decompressobj` 的严格单成员 gzip 解压器（拒绝截断、尾随数据与拼接成员）。"""
@@ -25,6 +27,7 @@ class StrictSingleGzipStream(io.RawIOBase):
         self._buf = bytearray()
         self._total_out = 0
         self._last_nonzero_end = 0
+        self._zero_out_trailer_bytes = 0
         self._eof = False
 
     @property
@@ -43,25 +46,26 @@ class StrictSingleGzipStream(io.RawIOBase):
     def _feed_until(self, target_len: int) -> None:
         while not self._eof and len(self._buf) < target_len:
             remaining_cap = self._max_bytes - self._total_out
-            if remaining_cap <= 0 and not self._decomp.unconsumed_tail:
-                probe = self._inner.read(1)
-                if probe:
-                    extra = self._decomp.decompress(probe, max_length=1)
-                    if extra or not self._decomp.eof:
-                        raise self._error_factory(
-                            f"归档解压流总字节数超过上限 ({self._max_bytes})，疑似压缩炸弹。"
-                        )
-                if not self._decomp.eof:
-                    raise self._error_factory("gzip 归档流截断或缺少合法 trailer。")
-                self._finalize_eof()
-                return
-            src = self._decomp.unconsumed_tail or self._inner.read(32768)
+            if self._decomp.unconsumed_tail:
+                src = self._decomp.unconsumed_tail
+                fresh_read = False
+            else:
+                src = self._inner.read(32768)
+                fresh_read = True
             if not src:
                 if not self._decomp.eof:
                     raise self._error_factory("gzip 归档流截断或缺少合法 trailer。")
                 self._finalize_eof()
                 return
-            out = self._decomp.decompress(src, max_length=remaining_cap + 1)
+            if remaining_cap <= 0 and fresh_read:
+                # 恰好达到 max_bytes 后可能仍需多轮读取被 chunk 拆分的 8B gzip trailer；
+                # 限制零产出尾随输入上限，避免恶意无限空块 DoS
+                self._zero_out_trailer_bytes += len(src)
+                if self._zero_out_trailer_bytes > _MAX_ZERO_OUTPUT_TRAILER_BYTES:
+                    raise self._error_factory(
+                        f"归档解压流总字节数达到上限 ({self._max_bytes}) 后仍未结束，疑似异常膨胀或损坏。"
+                    )
+            out = self._decomp.decompress(src, max_length=max(remaining_cap, 0) + 1)
             prev_out = self._total_out
             self._total_out += len(out)
             if self._total_out > self._max_bytes:

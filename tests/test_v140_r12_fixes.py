@@ -842,3 +842,222 @@ class _NoopGenForP2:
 class _DummyJudge:
     async def complete(self, *args: Any, **kwargs: Any) -> OpenAiCompatResponse:
         return OpenAiCompatResponse(content='{"results":[]}', usage=TokenUsage())
+
+
+# ---------------------------------------------------------------------------
+# R12 第 2 轮回归测试（2 项 P1 + 2 项 P2）
+# ---------------------------------------------------------------------------
+
+
+def test_r12_r2_p1_1_extract_json_object_six_on2_variants_linear() -> None:
+    """P1-1：全部 6 种嵌套 `{` 变体在 n=500/1000/2000/4000/5000（含变体 6 n=999）均呈线性毫秒级。"""
+    variants: list[tuple[str, Any, dict[str, int] | None]] = [
+        ("num1_no_comma", lambda n: '{"a":1 ' * n + '{"x":1}' + "}" * n, {"x": 1}),
+        ("num0_no_comma", lambda n: '{"a":0 ' * n + '{"x":1}' + "}" * n, {"x": 1}),
+        ("true_no_comma", lambda n: '{"a":true ' * n + '{"x":1}' + "}" * n, {"x": 1}),
+        ("k1_no_inner", lambda n: '{"k":1 ' * n + "}" * n, {"k": 1}),
+        ("k1_bad_no_inner", lambda n: '{"k":1 ' * n + "bad" + "}" * n, None),
+        ("str_no_comma", lambda n: '{"a":"x" ' * n + '{"x":1}' + "}" * n, {"x": 1}),
+        ("num1_with_comma", lambda n: '{"a":1,' * n + '{"x":1}' + "}" * n, {"x": 1}),
+    ]
+    sizes = (500, 1000, 2000, 4000, 5000)
+
+    for name, builder, expected in variants:
+        timings: dict[int, float] = {}
+        for n in sizes:
+            payload = builder(n)
+            # 预热一次降低首次分配与 CPU 调频抖动
+            if expected is None:
+                with pytest.raises(ValueError):
+                    extract_json_object(payload)
+            else:
+                assert extract_json_object(payload) == expected
+            samples: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                if expected is None:
+                    with pytest.raises(ValueError):
+                        extract_json_object(payload)
+                else:
+                    assert extract_json_object(payload) == expected
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            timings[n] = min(samples)
+
+        assert timings[5000] < 50.0, f"{name} @ n=5000 耗时过高: {timings[5000]:.2f}ms (all={timings})"
+        assert timings[5000] <= max(timings[1000] * 7.0, 15.0), (
+            f"{name} 疑似超线性退化: {timings}"
+        )
+
+    # 变体 6 的 n=999（恰好低于深度阈值 1000）也须毫秒级返回合法内层对象
+    p_999 = '{"a":1,' * 999 + '{"x":1}' + "}" * 999
+    t0 = time.perf_counter()
+    assert extract_json_object(p_999) == {"x": 1}
+    assert (time.perf_counter() - t0) * 1000.0 < 50.0
+
+    # 回归 deep 2000 与 poison 30000 不退化且零 RecursionError
+    with pytest.raises(ValueError, match="嵌套层级过深"):
+        extract_json_object('{"a": ' * 2000 + "1" + "}" * 2000)
+    t_poison = time.perf_counter()
+    assert extract_json_object('{"x": ' * 1000 + "bad" + "}" * 1000 + ' {"ok": 1}') == {"ok": 1}
+    assert (time.perf_counter() - t_poison) * 1000.0 < 50.0
+    t_poison_30k = time.perf_counter()
+    assert extract_json_object('{"a":1 ' * 30000 + "}" * 30000) == {"a": 1}
+    assert (time.perf_counter() - t_poison_30k) * 1000.0 < 300.0
+    t_poison_30k_bad = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object('{"a":1 ' * 30000 + "bad" + "}" * 30000)
+    assert (time.perf_counter() - t_poison_30k_bad) * 1000.0 < 300.0
+
+
+def test_r12_r2_p1_new_1_bom_unicode_escape_blocked_everywhere() -> None:
+    """P1-NEW-1：UTF-8 BOM + JSON \\u 转义必须在 scan_state_leak_markers、pack_bytes、verify_bytes 全部拦截。"""
+    marker_payload = b'\xef\xbb\xbf{"k":"\\u0054EST_SECRET_MARKER"}'
+    privkey_payload = (
+        b'\xef\xbb\xbf{"k":"\\u002d\\u002d\\u002d\\u002d\\u002dBEGIN RSA PRIVATE KEY'
+        b'\\u002d\\u002d\\u002d\\u002d\\u002d"}'
+    )
+    # 1. scan_state_leak_markers
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(marker_payload, ("TEST_SECRET_MARKER",))
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(privkey_payload, ("TEST_SECRET_MARKER",))
+    # 含前导空格与 BOM 的 NDJSON 行同样拦截
+    ndjson_bom = b'{"ok":1}\n \xef\xbb\xbf{"k":"\\u0054EST_SECRET_MARKER"}\n'
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(ndjson_bom, ("TEST_SECRET_MARKER",))
+
+    # 2. pack_bytes 与 verify_bytes（绕过 pack_bytes 直接构造 tar.gz 验证 verify_bytes）
+    import tarfile
+
+    arch = CheckpointArchiver(verdict_markers=("TEST_SECRET_MARKER",))
+    base = _sample_archive_files()
+    for name, bad_data in (("surface/bom_marker.json", marker_payload), ("surface/bom_key.json", privkey_payload)):
+        with pytest.raises(CheckpointArchiveError, match="防泄密标记词|明文私钥"):
+            arch.pack_bytes({**base, name: bad_data})
+
+        # 构造未经过 pack_bytes 扫描的合法格式 tar.gz，确认 verify_bytes 同样拒收
+        raw_tar_buf = io.BytesIO()
+        all_files = {**base, name: bad_data}
+        with tarfile.open(fileobj=raw_tar_buf, mode="w:gz") as tf:
+            for d in ("surface", "patches"):
+                di = tarfile.TarInfo(d)
+                di.type = tarfile.DIRTYPE
+                tf.addfile(di)
+            import hashlib
+
+            hashes = {k: hashlib.sha256(v).hexdigest() for k, v in sorted(all_files.items())}
+            all_files["checksums.sha256"] = "".join(
+                f"{h}  {k}\n" for k, h in sorted(hashes.items())
+            ).encode("utf-8")
+            for path, content in sorted(all_files.items()):
+                ti = tarfile.TarInfo(path)
+                ti.size = len(content)
+                ti.mtime = 0
+                tf.addfile(ti, io.BytesIO(content))
+        with pytest.raises(CheckpointArchiveError, match="防泄密标记词|明文私钥"):
+            arch.verify_bytes(raw_tar_buf.getvalue())
+
+
+def test_r12_r2_p2_new_1_nested_json_strings_and_prose_unicode_escapes() -> None:
+    """P2-NEW-1：递归展开嵌套 JSON 字符串（深度 <= 8）及单行散文内嵌 \\uXXXX 拦截，且零误杀正常文本。"""
+    # 双层 JSON 编码转义（含标记词与私钥）
+    double_marker = json.dumps({"outer": json.dumps({"k": "\\u0054EST_SECRET_MARKER"})}).replace("\\\\u", "\\u")
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(double_marker.encode("utf-8"), ("TEST_SECRET_MARKER",))
+
+    # 三层 JSON 字符串嵌套（无外层明文），逐层展开拦截
+    inner_l3 = '{"k":"\\u0054EST_SECRET_MARKER"}'
+    triple_nested = json.dumps({"l1": json.dumps({"l2": json.dumps({"l3": inner_l3})})}).encode("utf-8")
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(triple_nested, ("TEST_SECRET_MARKER",))
+
+    # 超过 8 层嵌套 JSON 字符串必须触发深度上限拒收
+    deep_str: Any = '{"leaf":"\\n"}'
+    for _ in range(9):
+        deep_str = json.dumps({"n": deep_str})
+    with pytest.raises(EvolveStateLeakageError, match="递归深度"):
+        scan_state_leak_markers(deep_str.encode("utf-8"), ("TEST_SECRET_MARKER",))
+
+    # 单行散文内嵌 \uXXXX 与双反斜杠 \\uXXXX
+    prose_u = r"排查记录：发现字段 \u0054\u0045\u0053\u0054_SECRET_MARKER 异常"
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(prose_u.encode("utf-8"), ("TEST_SECRET_MARKER",))
+    prose_double_u = r'note: {"k":"\\u0054\\u0045\\u0053\\u0054_SECRET_MARKER"}'
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(prose_double_u.encode("utf-8"), ("TEST_SECRET_MARKER",))
+    prose_privkey = r"inline \u002d\u002d\u002d\u002d\u002dBEGIN RSA PRIVATE KEY\u002d\u002d\u002d\u002d\u002d end"
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(prose_privkey.encode("utf-8"))
+    # 双重编码 \u005c\u00750054 -> \u0054 -> T
+    prose_nested_u = r"note \u005c\u00750054EST_SECRET_MARKER"
+    with pytest.raises(EvolveStateLeakageError):
+        scan_state_leak_markers(prose_nested_u.encode("utf-8"), ("TEST_SECRET_MARKER",))
+
+    # 正常文本含 \uXXXX、Windows 路径与合法代理对零误杀
+    scan_state_leak_markers(
+        r"示例 \u0041\u0042 和 \uD83D\uDE00 与路径 C:\users\demo".encode(),
+        ("TEST_SECRET_MARKER",),
+    )
+    scan_state_leak_markers(
+        json.dumps({"outer": json.dumps({"note": "normal \\u0041 text"})}).encode("utf-8"),
+        ("TEST_SECRET_MARKER",),
+    )
+
+
+def test_r12_r2_p2_new_2_gzip_trailer_split_byte_by_byte() -> None:
+    """P2-NEW-2：合法 1000B gzip 在 max_bytes=1000 且 trailer 逐字节到达时不误报压缩炸弹。"""
+    from tidaltolabs.agent_evolve._archive_gzip import StrictSingleGzipStream
+
+    class _ByteByByteStream(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._pos = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            _ = size
+            if self._pos >= len(self._data):
+                return b""
+            b = self._data[self._pos : self._pos + 1]
+            self._pos += 1
+            return b
+
+    plain_1000 = b"A" * 1000
+    gz_1000 = gzip.compress(plain_1000, mtime=0)
+    stream = StrictSingleGzipStream(
+        _ByteByByteStream(gz_1000),  # type: ignore[arg-type]
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    assert stream.read(-1) == plain_1000
+    assert stream.total_out == 1000
+
+    # 1001B 仍须立即触发压缩炸弹拦截
+    gz_1001 = gzip.compress(b"A" * 1001, mtime=0)
+    stream_over = StrictSingleGzipStream(
+        _ByteByByteStream(gz_1001),  # type: ignore[arg-type]
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    with pytest.raises(CheckpointArchiveError, match="压缩炸弹"):
+        stream_over.read(-1)
+
+    # 缺少最后 1B trailer 仍报截断
+    stream_trunc = StrictSingleGzipStream(
+        _ByteByByteStream(gz_1000[:-1]),  # type: ignore[arg-type]
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    with pytest.raises(CheckpointArchiveError, match="截断"):
+        stream_trunc.read(-1)
+
+    # EOF 后多出 1B 尾随字节仍拒绝
+    stream_trail = StrictSingleGzipStream(
+        _ByteByByteStream(gz_1000 + b"\x00"),  # type: ignore[arg-type]
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    with pytest.raises(CheckpointArchiveError, match="尾随"):
+        stream_trail.read(-1)
