@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tarfile
 import time
 from collections.abc import Mapping, Sequence
@@ -929,6 +930,16 @@ def test_r11_probe_result_replay_stats_recursive_freeze() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _timing_budget_ms(base_ms: float) -> float:
+    """启用覆盖率跟踪或监控时按实测插桩倍率放宽绝对耗时阈值，消除 CI 抖动。"""
+    if sys.gettrace() is not None:
+        return base_ms * 40.0
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None:
+        return base_ms * 40.0
+    return base_ms
+
+
 def test_r11_round2_linear_brace_matching_no_quadratic() -> None:
     """回归 P1-N1：未闭合 `{` 与未闭合引号均须在线性时间内完成，且保留 JSON 字符串字面量。"""
     cases = (
@@ -941,13 +952,13 @@ def test_r11_round2_linear_brace_matching_no_quadratic() -> None:
         with pytest.raises(ValueError):
             extract_json_object(payload)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 200.0, f"未闭合输入耗时过长 ({elapsed_ms:.2f} ms)"
+        assert elapsed_ms < _timing_budget_ms(200.0), f"未闭合输入耗时过长 ({elapsed_ms:.2f} ms)"
 
     # 孤立未闭合引号须迅速失败且不重复扫文末
     t_unclosed = time.perf_counter()
     with pytest.raises(ValueError):
         extract_json_object('bad { "x": "')
-    assert (time.perf_counter() - t_unclosed) * 1000.0 < 5.0
+    assert (time.perf_counter() - t_unclosed) * 1000.0 < _timing_budget_ms(5.0)
 
     # 大量未闭合 `{` 后接合法对象仍须准确提取，且普通散文孤立 `"` 不吞掉后续 JSON
     assert extract_json_object("{ " * 10000 + '{"real": 1}') == {"real": 1}

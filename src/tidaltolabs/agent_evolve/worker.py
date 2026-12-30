@@ -19,6 +19,7 @@ from tidaltolabs.agent_llm import BudgetExceededError, EvolveBudgetGuard
 
 from tidaltolabs.agent_evolve._summary_helpers import (
     build_unified_eval_summary,
+    compute_always_on_prompt_chars,
     resolve_overfit_suspected,
 )
 from tidaltolabs.agent_evolve.control_plane import CheckpointPublisher, ReviewFeedbackSyncer
@@ -256,10 +257,6 @@ class RestStageReporter:
             await _send(client)
 
 
-def _count_prompt_chars(prompts: Mapping[str, str]) -> int:
-    return sum(len(text) for text in prompts.values())
-
-
 class EvolveWorker:
     """独立进程后台演进 Worker：驱动 `EvolveEngine`、同步审阅回执、注册 Checkpoint 并上报阶段状态。"""
 
@@ -320,7 +317,10 @@ class EvolveWorker:
             max_calls=cfg.max_calls,
         )
         events: list[EvolveStageEvent] = []
-        base_prompt_chars = _count_prompt_chars(self.engine.target.base_bundle.system_prompts)
+        base_prompt_chars = compute_always_on_prompt_chars(
+            self.engine.target.base_bundle,
+            self.engine.target.surface_spec,
+        )
 
         common_kwargs: dict[str, Any] = {
             "evolve_run_id": evolve_run_id,
@@ -455,11 +455,10 @@ class EvolveWorker:
             )
 
         selected_eval = result.selected_eval
-        eval_summary = build_unified_eval_summary(result)
-        overfit_suspected = resolve_overfit_suspected(result)
-
         eff_bundle = result.selected_bundle or self.engine.target.base_bundle
-        prompt_chars = _count_prompt_chars(eff_bundle.system_prompts)
+        prompt_chars = compute_always_on_prompt_chars(eff_bundle, self.engine.target.surface_spec)
+        eval_summary = build_unified_eval_summary(result, prompt_chars=prompt_chars)
+        overfit_suspected = resolve_overfit_suspected(result)
         archive_sha256 = result.archive_result.sha256 if result.archive_result is not None else None
         archive_uri: str | None = None
 

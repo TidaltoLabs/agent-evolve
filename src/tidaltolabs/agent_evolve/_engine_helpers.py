@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING, Any
 from tidaltolabs.agent_core import HarnessCheckpoint
 
 from tidaltolabs.agent_evolve._async_utils import maybe_await
-from tidaltolabs.agent_evolve._summary_helpers import build_archive_payloads
+from tidaltolabs.agent_evolve._summary_helpers import (
+    build_archive_payloads,
+    compute_always_on_prompt_chars,
+)
 from tidaltolabs.agent_evolve.archive import (
     ArchivePackResult,
     ArchiveStorePort,
@@ -88,6 +91,7 @@ def assemble_and_pack_archive_bytes(
     best_candidate_eval: ThreeSetEvaluation | None,
     budget_snapshot: BudgetSnapshot,
     epoch_id: str,
+    prompt_chars: int | None = None,
 ) -> tuple[bytes, ArchivePackResult]:
     """在内存中组装固定 6 项归档载荷并打包为确定性 `.tar.gz` 字节串（零 `.staging` 落盘）。"""
     files: dict[str, bytes] = {}
@@ -118,6 +122,11 @@ def assemble_and_pack_archive_bytes(
         indent=2,
     ).encode("utf-8")
 
+    eff_prompt_chars = (
+        prompt_chars
+        if prompt_chars is not None
+        else compute_always_on_prompt_chars(proposal.bundle, target.surface_spec)
+    )
     eval_report, evidence_text = build_archive_payloads(
         checkpoint_id=checkpoint.checkpoint_id,
         runtime_key=target.runtime_key,
@@ -132,6 +141,7 @@ def assemble_and_pack_archive_bytes(
         best_candidate_eval=best_candidate_eval,
         budget_snapshot=budget_snapshot,
         markers=verdict_markers,
+        prompt_chars=eff_prompt_chars,
     )
     files["eval_report.json"] = json.dumps(
         eval_report,

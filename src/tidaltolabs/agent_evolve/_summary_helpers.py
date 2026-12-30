@@ -12,10 +12,22 @@ from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, sanitize_verdict_mar
 from tidaltolabs.agent_llm import BudgetSnapshot
 
 if TYPE_CHECKING:
-    from tidaltolabs.agent_core.checkpoint import ToolRecordReplayInterceptor
+    from tidaltolabs.agent_core import SurfaceSpec
+    from tidaltolabs.agent_core.checkpoint import HarnessBundle, ToolRecordReplayInterceptor
 
     from tidaltolabs.agent_evolve.engine import EvolveResult, ProposalOutcome
     from tidaltolabs.agent_evolve.target import ProbeResult, ThreeSetEvaluation
+
+
+def compute_always_on_prompt_chars(
+    bundle: HarnessBundle,
+    surface_spec: SurfaceSpec | None = None,
+) -> int:
+    """计算常驻提示词字符数（优先累加 `always_on_keys`，未配置时回落全量 `system_prompts`）。"""
+    prompts = bundle.system_prompts
+    if surface_spec is not None and surface_spec.always_on_keys:
+        return sum(len(prompts.get(key, "")) for key in dict.fromkeys(surface_spec.always_on_keys))
+    return sum(len(text) for text in prompts.values())
 
 _REPLAY_INT_KEYS: frozenset[str] = frozenset(
     {
@@ -263,13 +275,31 @@ def build_unified_eval_summary(
     result: EvolveResult,
     *,
     include_token_breakdown: bool = True,
+    prompt_chars: int | None = None,
 ) -> dict[str, Any]:
     """在 `PROMOTE_CANDIDATE` 与 `KEEP_BASE` 两种终态下统一构建 `eval_summary`。
 
     保留原有 `selected_eval.to_dict()` 顶层字段、`gate_verdict` 与顶层 `gatePassed`（兼容 `v1.3.0`），
-    同时统一附带 `baseline`、`best_candidate`、`outcomes` 及可选 `token_breakdown`。
+    同时统一写入 6 个顶层汇总指标并附带 `baseline`、`best_candidate`、`outcomes` 及可选 `token_breakdown`。
     """
-    summary = result.selected_eval.to_dict()
+    selected_eval = result.selected_eval
+    summary = selected_eval.to_dict()
+    eff_prompt_chars = (
+        prompt_chars
+        if prompt_chars is not None
+        else (
+            compute_always_on_prompt_chars(result.selected_bundle)
+            if result.selected_bundle is not None
+            else None
+        )
+    )
+    summary["diag_score"] = selected_eval.diag.pass_rate
+    summary["regression_score"] = selected_eval.regression.pass_rate
+    summary["holdout_score"] = selected_eval.holdout.pass_rate
+    summary["tool_error_rate"] = selected_eval.tool_error_rate
+    summary["avg_steps"] = selected_eval.avg_steps
+    summary["prompt_chars"] = eff_prompt_chars
+
     rep_verdict, _ = _select_representative_verdict(result)
     if rep_verdict is not None:
         summary["gate_verdict"] = rep_verdict.to_dict()
@@ -395,6 +425,7 @@ def build_archive_payloads(
     best_candidate_eval: ThreeSetEvaluation | None,
     budget_snapshot: BudgetSnapshot,
     markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
+    prompt_chars: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     """构建归档内经清洗的 `eval_report.json` 字典与 `EVIDENCE.md` 文本。"""
     assert outcome.gate_verdict is not None
@@ -406,6 +437,12 @@ def build_archive_payloads(
 
     eval_report: dict[str, Any] = {
         "decision": "PROMOTE_CANDIDATE",
+        "diag_score": selected_eval.diag.pass_rate,
+        "regression_score": selected_eval.regression.pass_rate,
+        "holdout_score": selected_eval.holdout.pass_rate,
+        "tool_error_rate": selected_eval.tool_error_rate,
+        "avg_steps": selected_eval.avg_steps,
+        "prompt_chars": prompt_chars,
         "baseline": _sanitize_three_set_dict(baseline_eval.to_dict(), markers),
         "candidate": _sanitize_three_set_dict(selected_eval.to_dict(), markers),
         "best_candidate": (
@@ -447,6 +484,7 @@ __all__ = [
     "build_archive_payloads",
     "build_token_breakdown",
     "build_unified_eval_summary",
+    "compute_always_on_prompt_chars",
     "format_failure_breakdown_markdown",
     "format_replay_stats_markdown",
     "pick_best_candidate_eval",

@@ -8,6 +8,7 @@ from tidaltolabs.agent_core.checkpoint import (
 from tidaltolabs.agent_evolve._summary_helpers import (
     build_token_breakdown,
     build_unified_eval_summary,
+    compute_always_on_prompt_chars,
     format_failure_breakdown_markdown,
     pick_best_candidate_eval,
     summarize_proposal_outcome,
@@ -358,6 +359,7 @@ __all__ = [
     "build_unified_eval_summary",
     "build_worker_app_cli_parser",
     "collect_with_backfill",
+    "compute_always_on_prompt_chars",
     "compute_dataset_sha256",
     "compute_state_sha256_and_etag",
     "copy_evolve_state",

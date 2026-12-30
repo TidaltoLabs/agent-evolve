@@ -123,7 +123,7 @@ class StrongLlmSlotConfig:
         _validate_optional_top_p(self.top_p, "StrongLlmSlotConfig.top_p")
 
     def for_role(self, role: LlmRole) -> StrongLlmSlotConfig:
-        """解析指定强模型角色对应的最终槽位配置（含角色级 `max_tokens` 回落解析）。"""
+        """解析指定强模型角色对应的最终槽位配置（含 3 级 `max_tokens`/`temperature`/`top_p` 继承）。"""
         role_max_map = {
             "diagnoser": self.diagnoser_max_tokens,
             "proposer": self.proposer_max_tokens,
@@ -137,9 +137,21 @@ class StrongLlmSlotConfig:
         role_max = role_max_map.get(role)
         override = override_map.get(role)
         if override is not None:
-            if override.max_tokens is None and role_max is not None:
-                return replace(override, max_tokens=role_max)
-            return override
+            eff_max_tokens = (
+                override.max_tokens
+                if override.max_tokens is not None
+                else (role_max if role_max is not None else self.max_tokens)
+            )
+            eff_temperature = (
+                override.temperature if override.temperature is not None else self.temperature
+            )
+            eff_top_p = override.top_p if override.top_p is not None else self.top_p
+            return replace(
+                override,
+                max_tokens=eff_max_tokens,
+                temperature=eff_temperature,
+                top_p=eff_top_p,
+            )
         if role_max is not None and role_max != self.max_tokens:
             return replace(self, max_tokens=role_max)
         return self

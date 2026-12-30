@@ -38,6 +38,7 @@ from tidaltolabs.agent_evolve._engine_helpers import (
 )
 from tidaltolabs.agent_evolve._summary_helpers import (
     attach_replay_stats_if_missing,
+    compute_always_on_prompt_chars,
     pick_best_candidate_eval,
 )
 from tidaltolabs.agent_evolve.archive import (
@@ -656,6 +657,7 @@ class EvolveEngine:
             best_candidate_eval=best_candidate_eval,
             budget_snapshot=budget_snapshot,
             epoch_id=epoch_id,
+            prompt_chars=compute_always_on_prompt_chars(winner_prop.bundle, self.target.surface_spec),
         )
         archive_result = await persist_archive_bytes(
             clean_checkpoint_id=clean_checkpoint_id,
