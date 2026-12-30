@@ -2,6 +2,27 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.4.0] - 2026-12-30
+
+### 新增与架构解耦（M54a / M54b）
+- **存储无关两层窄端口与 A 刀 #1/#2 解耦**：完成 `trace_pool`、`trace_source`、`library`、`archive`、`control_plane`、`worker`、`epoch_git`、`llm_helpers` 与 `engine` 的窄端口与内存流解耦，补齐纯内存 `EvidenceReader` / `EvidenceSnapshot` 防泄密证据读取器；`engine.py` 精简并保持全源单文件 `< 800` LOC。
+- **7 大内收核心模块**：
+  - `env_config`：C98 环境变量集中解析、禁键零值回显与预算参数有限性校验。
+  - `llm_router`：C98 路由网关（400 参数剥离、429 退避、504 降档、`Lock` 原子计账与 `charge_id` 防双计）。
+  - `probe_runner`：C96/C97 只读阻断桩、夹具克隆回放与外部 `replay_interceptor` 透传尊重。
+  - `evaluator`：C99/C89 三条内置硬规则短路、中性业务上下文包装、批量 JSON Judge 与默认 `on_judge_error='ungraded'`（严守 `None != 0`）。
+  - `surgical_proposer`：共享诊断防双计、兼容 `EvidenceReader | Path`、`skill_trigger_required` 过滤、`always_on_max_chars` 预算保护与裁决标记词清洗。
+  - `state_store`（含 `_state_core` / `_state_adapters` / `_state_bridges`）：C100 5 命名空间、4 种平权适配器、5 种纯内存桥接与 `copy_evolve_state` 通用迁移。
+  - `app`：C101 `HostEvolveAdapter` 6 大薄扩展契约、`EvolveWorkerApp` 默认 `multipart` 上传与 `run_evolve_worker_cli` 退出码 `0/1/2/3/4`。
+
+### 安全与性能加固（R12 四轮盲审全票 PASS）
+- **严格 `O(n)` JSON / 围栏 / 防泄密扫描**：抽离 `_json_scan_helpers`（单遍 RFC 8259 局部状态机预标合法对象边界）、`_json_fence_index._FenceCloseIndex`（惰性单遍迭代式最大值线段树，`O(log k)` 围栏闭合查询）与 `_scan_helpers`（纯 `str.find("\\u")` 线性扫描替代二次方正则，支持前导 UTF-8 BOM 剥离、嵌套 JSON 字符串展开及 8 轮未收敛 fail-closed 拒收）。
+- **单成员 gzip 严格校验**：新增 `_archive_gzip.StrictSingleGzipStream`，拒收尾随走私与 NUL 垃圾，严格追踪 trailer CRC32/ISIZE 与边界零产出尾随输入上限。
+- **计账、隔离与契约边界修复**：完成 bundle 指纹与轮次 nonce 防撞键、`StateStoreExperienceLibrary` 全入口裁决标记词清洗、严格 CAS ETag 解析（拒绝空引号/弱 ETag）、全量 REST 客户端禁用重定向与同源校验、`delete_state` `If-Match`/404/200/412 对齐以及严禁 `split.diag` 为空时回落 `pool_cases` 防止三集泄漏；补齐 `tests/test_v140_r12_fixes.py` 等 4 套测试。
+
+### 变更
+- 锁步升版至 `1.4.0`，对齐全部 5 条 `tidaltolabs-*` 依赖边界（`protocol`、`llm`、`core`、`eval` 及 optional `runtime`）至 `>=1.4.0,<2.0`，同步更新 `templates/Dockerfile.evolve` 默认版本至 `1.4.0`。
+
 ## [1.3.2] - 2026-12-30
 
 ### 修复（P0）

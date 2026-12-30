@@ -4,8 +4,8 @@
 ARG BASE_APP_IMAGE=ghcr.io/tidaltolabs/example-app:1.3.0
 FROM ${BASE_APP_IMAGE}
 
-ARG EVOLVE_VERSION=1.3.2
-ARG EVAL_VERSION=1.3.2
+ARG EVOLVE_VERSION=1.4.0
+ARG EVAL_VERSION=1.4.0
 
 USER root
 RUN apt-get update \
