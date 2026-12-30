@@ -51,8 +51,8 @@ def _make_eval(
     reg_rate: float | None,
     hold_rate: float | None,
     *,
-    tool_error_rate: float = 0.0,
-    avg_steps: float = 0.0,
+    tool_error_rate: float | None = None,
+    avg_steps: float | None = None,
 ) -> ThreeSetEvaluation:
     def _summary(name: str, rate: float | None) -> EvalSetSummary:
         if rate is None:
@@ -138,6 +138,14 @@ def test_build_unified_eval_summary_and_archive_payloads_preserve_none() -> None
         selected_bundle=HarnessBundle(system_prompts={"system_0": "hello", "extra": "world"}),
     )
     assert build_unified_eval_summary(result_with_bundle)["prompt_chars"] == 10
+    # 显式传入 surface_spec 时与 worker.py 常驻口径完全一致
+    assert (
+        build_unified_eval_summary(
+            result_with_bundle,
+            surface_spec=_make_surface_spec(("system_0",)),
+        )["prompt_chars"]
+        == 5
+    )
 
     # build_archive_payloads 同样写入 6 个顶层键并严格保留 None
     from tidaltolabs.agent_eval import ThreeSetGateVerdict
@@ -366,3 +374,68 @@ def test_strong_slot_for_role_three_level_inheritance() -> None:
     assert prop_override.max_tokens is None
     assert judge_override.temperature is None
     assert judge_override.top_p is None
+
+
+async def test_r14_p1_05_empty_and_zero_step_metrics_are_none() -> None:
+    """R14-PY-P1-05：空样本/无有效步数严格返回 `None`；有步数且零错误仍返回 `0.0`。"""
+    from tidaltolabs.agent_evolve import (
+        EvolveLlmRouter,
+        OfflineReplayProbeRunner,
+        OfflineThreeSetEvaluator,
+        OpenAiCompatResponse,
+    )
+
+    # 1. dataclass 默认值严格为 None
+    empty_eval = ThreeSetEvaluation(
+        diag=EvalSetSummary(name="diag", pass_rate=None, sample_size=0, passed_count=None),
+        regression=EvalSetSummary(name="regression", pass_rate=None, sample_size=0, passed_count=None),
+        holdout=EvalSetSummary(name="holdout", pass_rate=None, sample_size=0, passed_count=None),
+    )
+    assert empty_eval.tool_error_rate is None
+    assert empty_eval.avg_steps is None
+
+    # 2. OfflineThreeSetEvaluator：空样本 / 0 步样本 -> None；有步数零错误 -> 0.0
+    class _OkJudge:
+        async def complete(self, *args: Any, **kwargs: Any) -> OpenAiCompatResponse:
+            _ = (args, kwargs)
+            return OpenAiCompatResponse(
+                content=json.dumps({"results": [{"case_id": "c1", "passed": True, "reason": "ok"}]}),
+                usage=TokenUsage(),
+            )
+
+    evaluator = OfflineThreeSetEvaluator(
+        llm_router=EvolveLlmRouter(clients={"judge": _OkJudge()}),
+        reply_generator=lambda b, c: ("ok", "stop"),
+    )
+    res_empty = await evaluator.evaluate_three_sets(HarnessBundle(), diag_cases=())
+    assert res_empty.tool_error_rate is None
+    assert res_empty.avg_steps is None
+
+    zero_step_case = TraceCase(case_id="c1", runtime_key="rt_v150", user_message="q")
+    res_zero_step = await evaluator.evaluate_three_sets(HarnessBundle(), diag_cases=(zero_step_case,))
+    assert res_zero_step.tool_error_rate is None
+    assert res_zero_step.avg_steps is None
+
+    with_steps_case = TraceCase(
+        case_id="c1",
+        runtime_key="rt_v150",
+        user_message="q",
+        step_count=4,
+        tool_error_count=0,
+    )
+    res_zero_err = await evaluator.evaluate_three_sets(HarnessBundle(), diag_cases=(with_steps_case,))
+    assert res_zero_err.tool_error_rate == 0.0
+    assert res_zero_err.avg_steps == 4.0
+
+    # 3. OfflineReplayProbeRunner：空样本 / 无计划工具调用 -> avg_steps is None
+    runner = OfflineReplayProbeRunner(tool_names=("read_kpi",), fixture=ToolReplayFixture(entries=()))
+    p_empty = await runner.run_probe(HarnessBundle(), (), proposal_id="p0")
+    assert p_empty.avg_steps is None
+    p_no_calls = await runner.run_probe(HarnessBundle(), (zero_step_case,), proposal_id="p1")
+    assert p_no_calls.avg_steps is None
+    p_with_calls = await runner.run_probe(
+        HarnessBundle(),
+        (TraceCase(case_id="c1", runtime_key="rt_v150", trajectory=({"tool_name": "read_kpi"},)),),
+        proposal_id="p2",
+    )
+    assert p_with_calls.avg_steps == 1.0

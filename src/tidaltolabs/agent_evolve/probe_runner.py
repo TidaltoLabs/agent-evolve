@@ -247,7 +247,7 @@ class OfflineReplayProbeRunner:
 
         shadow_records: tuple[ShadowCallRecord, ...] = eff_shadow.records
         replay_stats = self._build_replay_stats(eff_replay, cloned_fixture)
-        avg_steps = (total_steps / len(cases)) if cases else 0.0
+        avg_steps: float | None = (total_steps / len(cases)) if (cases and total_steps > 0) else None
         notes = "; ".join(obs_previews[:10])
         return ProbeResult(
             proposal_id=proposal_id,

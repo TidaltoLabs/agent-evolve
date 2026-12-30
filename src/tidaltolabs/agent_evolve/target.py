@@ -201,7 +201,7 @@ class ProbeResult:
     cost_usd: float = 0.0
     shadow_records: tuple[ShadowCallRecord, ...] = ()
     tool_error_count: int = 0
-    avg_steps: float = 0.0
+    avg_steps: float | None = None
     notes: str = ""
     unsafe_reason: str | None = None
     replay_stats: Mapping[str, Any] | None = None
@@ -234,8 +234,8 @@ class ThreeSetEvaluation:
     holdout: EvalSetSummary
     usage: TokenUsage = field(default_factory=TokenUsage)
     cost_usd: float = 0.0
-    tool_error_rate: float = 0.0
-    avg_steps: float = 0.0
+    tool_error_rate: float | None = None
+    avg_steps: float | None = None
     usage_already_recorded: bool = False
     recorded_budget_guard_id: int | None = field(default=None, repr=False, compare=False)
 

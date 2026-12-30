@@ -472,8 +472,9 @@ class OfflineThreeSetEvaluator:
         all_cases = [*diag_cases, *reg, *hold]
         err_total = sum(c.tool_error_count for c in all_cases)
         step_total = sum((c.step_count if c.step_count > 0 else len(c.trajectory)) for c in all_cases)
-        tool_err_rate = (err_total / step_total) if step_total > 0 else 0.0
-        avg_steps = (step_total / len(all_cases)) if all_cases else 0.0
+        # 严格遵守 None != 0：空样本或无有效步数时返回 None，有步数且零错误时仍返回 0.0
+        tool_err_rate: float | None = (err_total / step_total) if step_total > 0 else None
+        avg_steps: float | None = (step_total / len(all_cases)) if (all_cases and step_total > 0) else None
         router_guard = self.llm_router.budget_guard
 
         return ThreeSetEvaluation(

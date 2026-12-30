@@ -276,6 +276,7 @@ def build_unified_eval_summary(
     *,
     include_token_breakdown: bool = True,
     prompt_chars: int | None = None,
+    surface_spec: SurfaceSpec | None = None,
 ) -> dict[str, Any]:
     """在 `PROMOTE_CANDIDATE` 与 `KEEP_BASE` 两种终态下统一构建 `eval_summary`。
 
@@ -288,7 +289,7 @@ def build_unified_eval_summary(
         prompt_chars
         if prompt_chars is not None
         else (
-            compute_always_on_prompt_chars(result.selected_bundle)
+            compute_always_on_prompt_chars(result.selected_bundle, surface_spec)
             if result.selected_bundle is not None
             else None
         )
