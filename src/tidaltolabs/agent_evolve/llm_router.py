@@ -6,7 +6,7 @@ import asyncio
 import math
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import httpx
@@ -32,6 +32,37 @@ def _parse_retry_after(header_value: str | None) -> float | None:
     return delay if delay >= 0.0 else None
 
 
+def _validate_optional_max_tokens(val: int | None, label: str) -> None:
+    if val is None:
+        return
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{label} 必须为 >= 1 的非布尔整数")
+
+
+def _validate_optional_temperature(val: float | None, label: str) -> None:
+    if val is None:
+        return
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or not (0.0 <= float(val) <= 2.0)
+    ):
+        raise ValueError(f"{label} 必须为有限数值且位于 [0.0, 2.0]")
+
+
+def _validate_optional_top_p(val: float | None, label: str) -> None:
+    if val is None:
+        return
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or not (0.0 < float(val) <= 1.0)
+    ):
+        raise ValueError(f"{label} 必须为有限数值且位于 (0.0, 1.0]")
+
+
 @dataclass(frozen=True, kw_only=True)
 class StrongLlmSlotConfig:
     """强模型槽位配置（支持 `diagnoser` / `proposer` / `judge` 独立覆写与美元单价估算）。"""
@@ -52,6 +83,12 @@ class StrongLlmSlotConfig:
     max_retries: int = 3
     backoff_base_sec: float = 0.25
     backoff_max_sec: float = 8.0
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    diagnoser_max_tokens: int | None = None
+    proposer_max_tokens: int | None = None
+    judge_max_tokens: int | None = None
     diagnoser_override: StrongLlmSlotConfig | None = None
     proposer_override: StrongLlmSlotConfig | None = None
     judge_override: StrongLlmSlotConfig | None = None
@@ -78,15 +115,33 @@ class StrongLlmSlotConfig:
             raise ValueError("StrongLlmSlotConfig.timeout_sec 必须为有限且 > 0 的数值")
         if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
             raise ValueError("StrongLlmSlotConfig.max_retries 必须为 >= 0 的整数")
+        _validate_optional_max_tokens(self.max_tokens, "StrongLlmSlotConfig.max_tokens")
+        _validate_optional_max_tokens(self.diagnoser_max_tokens, "StrongLlmSlotConfig.diagnoser_max_tokens")
+        _validate_optional_max_tokens(self.proposer_max_tokens, "StrongLlmSlotConfig.proposer_max_tokens")
+        _validate_optional_max_tokens(self.judge_max_tokens, "StrongLlmSlotConfig.judge_max_tokens")
+        _validate_optional_temperature(self.temperature, "StrongLlmSlotConfig.temperature")
+        _validate_optional_top_p(self.top_p, "StrongLlmSlotConfig.top_p")
 
     def for_role(self, role: LlmRole) -> StrongLlmSlotConfig:
-        """解析指定强模型角色对应的最终槽位配置。"""
-        if role == "diagnoser" and self.diagnoser_override is not None:
-            return self.diagnoser_override
-        if role == "proposer" and self.proposer_override is not None:
-            return self.proposer_override
-        if role == "judge" and self.judge_override is not None:
-            return self.judge_override
+        """解析指定强模型角色对应的最终槽位配置（含角色级 `max_tokens` 回落解析）。"""
+        role_max_map = {
+            "diagnoser": self.diagnoser_max_tokens,
+            "proposer": self.proposer_max_tokens,
+            "judge": self.judge_max_tokens,
+        }
+        override_map = {
+            "diagnoser": self.diagnoser_override,
+            "proposer": self.proposer_override,
+            "judge": self.judge_override,
+        }
+        role_max = role_max_map.get(role)
+        override = override_map.get(role)
+        if override is not None:
+            if override.max_tokens is None and role_max is not None:
+                return replace(override, max_tokens=role_max)
+            return override
+        if role_max is not None and role_max != self.max_tokens:
+            return replace(self, max_tokens=role_max)
         return self
 
     def estimate_cost_usd(self, usage: TokenUsage) -> float:
@@ -131,6 +186,14 @@ class ProbeLlmSlotConfig:
     max_retries: int = 2
     backoff_base_sec: float = 0.25
     backoff_max_sec: float = 8.0
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+
+    def __post_init__(self) -> None:
+        _validate_optional_max_tokens(self.max_tokens, "ProbeLlmSlotConfig.max_tokens")
+        _validate_optional_temperature(self.temperature, "ProbeLlmSlotConfig.temperature")
+        _validate_optional_top_p(self.top_p, "ProbeLlmSlotConfig.top_p")
 
     def to_openai_compat_config(self) -> OpenAiCompatConfig:
         """转为底层 `OpenAiCompatConfig`。"""
@@ -317,6 +380,7 @@ class EvolveLlmRouter:
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        top_p: float | None = None,
         extra_body: Mapping[str, Any] | None = None,
         charge_id: str | None = None,
     ) -> EvolveLlmResult:
@@ -331,7 +395,12 @@ class EvolveLlmRouter:
             if reasoning_effort is not None
             else (cfg.reasoning_effort if isinstance(cfg, StrongLlmSlotConfig) else None)
         )
+        eff_max_tokens = max_tokens if max_tokens is not None else (cfg.max_tokens if cfg is not None else None)
+        eff_temperature = temperature if temperature is not None else (cfg.temperature if cfg is not None else None)
+        eff_top_p = top_p if top_p is not None else (cfg.top_p if cfg is not None else None)
         cur_extra = dict(extra_body) if extra_body is not None else {}
+        if eff_top_p is not None and "top_p" not in cur_extra:
+            cur_extra["top_p"] = eff_top_p
         include_stream_options = True
         supports_omit_stream_options = self._client_supports_omit_stream_options(client)
         stripped_params: list[str] = []
@@ -346,8 +415,8 @@ class EvolveLlmRouter:
             attempt_cid = self._attempt_charge_id(charge_id, attempt_idx)
             kwargs: dict[str, Any] = {
                 "reasoning_effort": current_effort,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
+                "temperature": eff_temperature,
+                "max_tokens": eff_max_tokens,
                 "extra_body": cur_extra or None,
                 "charge_id": attempt_cid,
                 "budget_guard": None,

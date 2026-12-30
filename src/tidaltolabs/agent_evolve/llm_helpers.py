@@ -74,6 +74,46 @@ def _extract_delta_text(raw: Any) -> str:
     return ""
 
 
+def normalize_openai_compat_url(
+    base_url: str,
+    endpoint_path: str = "/v1/chat/completions",
+    *,
+    allow_insecure_http: bool = False,
+) -> tuple[str, str]:
+    """归一化 OpenAI 兼容 `base_url` 与 `endpoint_path`，返回 `(origin, effective_path)`。
+
+    - 先执行 `validate_internal_base_url` 与 `validate_endpoint_path`；
+    - 在 `httpx.URL` 规范化前拒绝原始 `base_url` 与 `endpoint_path` 中的 `..` 路径段与重复 `//`；
+    - 保留反向代理子路径，并对 `/v1` + `/v1/...` 执行安全去重与幂等归一化；
+    - 对最终 `effective_path` 二次校验并严禁 `..` 路径段与重复 `//`。
+    """
+    parsed = validate_internal_base_url(base_url, allow_insecure_http=allow_insecure_http)
+    ep = validate_endpoint_path(endpoint_path)
+    # httpx.URL 会自动折叠 /../，必须在原始 URL 路径串上拦截路径穿越与重复斜杠
+    raw_after_scheme = base_url.strip().split("://", 1)[1] if "://" in base_url else ""
+    raw_base_path = raw_after_scheme.split("/", 1)[1] if "/" in raw_after_scheme else ""
+    if raw_base_path:
+        raw_path_with_slash = f"/{raw_base_path}"
+        if "//" in raw_path_with_slash or any(seg == ".." for seg in raw_path_with_slash.split("/")):
+            raise ValueError(f"base_url 路径包含非法片段（'//' 或 '..'）: {base_url!r}")
+    if "//" in ep or any(seg == ".." for seg in ep.split("/")):
+        raise ValueError(f"endpoint_path 包含非法片段（'//' 或 '..'）: {ep!r}")
+    origin = str(parsed.copy_with(path="", query=None, fragment=None))
+    base_path = parsed.path.rstrip("/")
+    if not base_path:
+        effective_path = ep
+    elif base_path == ep:
+        effective_path = ep
+    elif base_path.endswith("/v1") and ep.startswith("/v1/"):
+        effective_path = f"{base_path}{ep[3:]}"
+    else:
+        effective_path = f"{base_path}{ep}"
+    effective_path = validate_endpoint_path(effective_path)
+    if "//" in effective_path or any(seg == ".." for seg in effective_path.split("/")):
+        raise ValueError(f"归一化 endpoint_path 包含非法片段（'//' 或 '..'）: {effective_path!r}")
+    return origin, effective_path
+
+
 @dataclass(frozen=True, kw_only=True)
 class OpenAiCompatConfig:
     """OpenAI 兼容内部 LLM 端点配置（强制 SSRF / 同源与流式响应体积上限）。"""
@@ -90,8 +130,11 @@ class OpenAiCompatConfig:
     max_response_bytes: int = 16_777_216
 
     def __post_init__(self) -> None:
-        validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
-        validate_endpoint_path(self.endpoint_path)
+        normalize_openai_compat_url(
+            self.base_url,
+            self.endpoint_path,
+            allow_insecure_http=self.allow_insecure_http,
+        )
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("OpenAiCompatConfig.model 不能为空")
         if self.service_tier is not None and (not isinstance(self.service_tier, str) or not self.service_tier.strip()):
@@ -107,6 +150,16 @@ class OpenAiCompatConfig:
             raise ValueError("OpenAiCompatConfig.max_response_bytes 必须为整数")
         if self.max_response_bytes < 1:
             raise ValueError("OpenAiCompatConfig.max_response_bytes 必须 >= 1")
+
+    @property
+    def resolved_endpoint_path(self) -> str:
+        """返回经 `/v1` 去重与反代子路径安全归一化后的请求路径。"""
+        _, effective_path = normalize_openai_compat_url(
+            self.base_url,
+            self.endpoint_path,
+            allow_insecure_http=self.allow_insecure_http,
+        )
+        return effective_path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -249,11 +302,13 @@ class OpenAiCompatEvolveClient:
         budget_guard: EvolveBudgetGuard | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._base_origin = validate_internal_base_url(
+        origin_str, eff_path = normalize_openai_compat_url(
             config.base_url,
+            config.endpoint_path,
             allow_insecure_http=config.allow_insecure_http,
         )
-        self._endpoint_path = validate_endpoint_path(config.endpoint_path)
+        self._base_origin = httpx.URL(origin_str)
+        self._endpoint_path = eff_path
         self.config = config
         self._budget_guard = budget_guard
         self._external_client = client
@@ -391,7 +446,9 @@ class OpenAiCompatEvolveClient:
         headers: dict[str, str],
     ) -> tuple[str, str, str | None, TokenUsage, str | None, int | None]:
         """发送单次流式请求（兼容非流式 JSON 容错）；遇 HTTP 504 返回 `status_code=504` 交由上层降档。"""
-        req = client.build_request("POST", self._endpoint_path, json=payload, headers=headers)
+        # 显式使用归一化后的完整绝对 URL，避免外部注入带子路径 base_url 的 AsyncClient 重复拼接路径
+        target_url = self._base_origin.copy_with(path=self._endpoint_path)
+        req = client.build_request("POST", target_url, json=payload, headers=headers)
         assert_same_origin(self._base_origin, req.url)
         try:
             resp = await client.send(req, stream=True, follow_redirects=False)
@@ -611,7 +668,7 @@ class OpenAiCompatEvolveClient:
         if self._external_client is not None:
             return await _execute(self._external_client)
         async with httpx.AsyncClient(
-            base_url=self.config.base_url,
+            base_url=str(self._base_origin),
             timeout=self.config.timeout_sec,
             follow_redirects=False,
         ) as client:
@@ -624,4 +681,5 @@ __all__ = [
     "OpenAiCompatConfig",
     "OpenAiCompatEvolveClient",
     "OpenAiCompatResponse",
+    "normalize_openai_compat_url",
 ]

@@ -136,6 +136,41 @@ class EvolveStateLeakageError(EvolveStateError):
         self.namespace = namespace
 
 
+class EvolveStateDecodeError(EvolveStateError):
+    """演进状态响应体内容类型或 JSON/JSONL 载荷结构非法（HTTP 502）。"""
+
+    def __init__(
+        self,
+        message: str = "演进状态响应体解码失败或疑似错误信封。",
+        *,
+        runtime_key: str | None = None,
+        namespace: str | None = None,
+        content_type: str | None = None,
+    ) -> None:
+        super().__init__("STATE_PAYLOAD_DECODE_ERROR", message, status_code=502)
+        self.runtime_key = runtime_key
+        self.namespace = namespace
+        self.content_type = content_type
+
+
+_ERROR_ENV_MSG_KEYS: frozenset[str] = frozenset({"message", "msg", "error", "detail"})
+
+
+def _looks_like_http_error_envelope(
+    obj: Any,
+    *,
+    expected_keys: Sequence[str] = (),
+) -> bool:
+    """判定 JSON 对象是否疑似被误降级为 HTTP 200 的 API 错误信封（防误杀含扩展键的合法对象）。"""
+    if not isinstance(obj, Mapping) or "code" not in obj:
+        return False
+    if not any(k in obj for k in _ERROR_ENV_MSG_KEYS):
+        return False
+    if expected_keys and any(k in obj for k in expected_keys):
+        return False
+    return True
+
+
 def _has_control_char(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in value)
 
@@ -697,6 +732,7 @@ async def copy_evolve_state(
 __all__ = [
     "DEFAULT_MAX_STATE_BYTES",
     "EvolveStateConflictError",
+    "EvolveStateDecodeError",
     "EvolveStateError",
     "EvolveStateLeakageError",
     "EvolveStateNotFoundError",
@@ -707,6 +743,7 @@ __all__ = [
     "HARD_MAX_STATE_BYTES",
     "InMemoryEvolveStateStore",
     "VALID_STATE_NAMESPACES",
+    "_looks_like_http_error_envelope",
     "compute_state_sha256_and_etag",
     "copy_evolve_state",
     "effective_max_state_bytes",

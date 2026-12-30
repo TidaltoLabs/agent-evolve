@@ -24,6 +24,7 @@ from tidaltolabs.agent_evolve._state_core import (
     HARD_MAX_STATE_BYTES,
     VALID_STATE_NAMESPACES,
     EvolveStateConflictError,
+    EvolveStateDecodeError,
     EvolveStateError,
     EvolveStateLeakageError,
     EvolveStateNotFoundError,
@@ -43,6 +44,7 @@ from tidaltolabs.agent_evolve._state_core import (
 __all__ = [
     "DEFAULT_MAX_STATE_BYTES",
     "EvolveStateConflictError",
+    "EvolveStateDecodeError",
     "EvolveStateError",
     "EvolveStateLeakageError",
     "EvolveStateNotFoundError",

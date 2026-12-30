@@ -115,6 +115,7 @@ from tidaltolabs.agent_evolve.llm_helpers import (
     OpenAiCompatConfig,
     OpenAiCompatEvolveClient,
     OpenAiCompatResponse,
+    normalize_openai_compat_url,
 )
 from tidaltolabs.agent_evolve.llm_router import (
     EvolveLlmResult,
@@ -144,6 +145,7 @@ from tidaltolabs.agent_evolve.state_store import (
     HARD_MAX_STATE_BYTES,
     VALID_STATE_NAMESPACES,
     EvolveStateConflictError,
+    EvolveStateDecodeError,
     EvolveStateError,
     EvolveStateLeakageError,
     EvolveStateNotFoundError,
@@ -257,6 +259,7 @@ __all__ = [
     "EvolveStage",
     "EvolveStageEvent",
     "EvolveStateConflictError",
+    "EvolveStateDecodeError",
     "EvolveStateError",
     "EvolveStateLeakageError",
     "EvolveStateNotFoundError",
@@ -365,6 +368,7 @@ __all__ = [
     "load_evolve_env_config",
     "make_experience_entry",
     "normalize_etag",
+    "normalize_openai_compat_url",
     "pick_best_candidate_eval",
     "run_evolve_worker_cli",
     "run_shadow_probe_tool_call",

@@ -355,7 +355,7 @@ class OfflineThreeSetEvaluator:
         if not cases:
             empty_sum = EvalSetSummary(
                 name=self._clean(set_name),
-                pass_rate=0.0,
+                pass_rate=None,
                 sample_size=0,
                 passed_count=None,
             )
@@ -426,17 +426,17 @@ class OfflineThreeSetEvaluator:
                     }
                 )
 
-        if graded_count == 0 and ungraded_count > 0:
+        if graded_count == 0:
             summary = EvalSetSummary(
                 name=self._clean(set_name),
-                pass_rate=0.0,
+                pass_rate=None,
                 sample_size=0,
                 passed_count=None,
-                failure_breakdown=failure_breakdown,
+                failure_breakdown=failure_breakdown or None,
                 sample_notes=tuple(sample_notes),
             )
         else:
-            pass_rate = (passed_count / graded_count) if graded_count > 0 else 0.0
+            pass_rate = passed_count / graded_count
             summary = EvalSetSummary(
                 name=self._clean(set_name),
                 pass_rate=pass_rate,

@@ -125,6 +125,10 @@ def _build_default_llm_router(
             model=settings.strong_llm_model,
             api_key=settings.strong_llm_api_key,
             allow_insecure_http=settings.allow_insecure_http,
+            max_tokens=settings.strong_llm_max_tokens,
+            diagnoser_max_tokens=settings.diagnoser_max_tokens,
+            proposer_max_tokens=settings.proposer_max_tokens,
+            judge_max_tokens=settings.judge_max_tokens,
         )
     if settings.probe_llm_base_url and settings.probe_llm_model:
         probe_cfg = ProbeLlmSlotConfig(
@@ -132,6 +136,9 @@ def _build_default_llm_router(
             model=settings.probe_llm_model,
             api_key=settings.probe_llm_api_key,
             allow_insecure_http=settings.allow_insecure_http,
+            max_tokens=settings.probe_max_tokens,
+            temperature=settings.probe_temperature,
+            top_p=settings.probe_top_p,
         )
     return EvolveLlmRouter(
         strong_config=strong_cfg,

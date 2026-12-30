@@ -17,11 +17,13 @@ from tidaltolabs.agent_evolve._state_core import (
     DEFAULT_MAX_STATE_BYTES,
     HARD_MAX_STATE_BYTES,
     EvolveStateConflictError,
+    EvolveStateDecodeError,
     EvolveStateError,
     EvolveStateLeakageError,
     EvolveStateObject,
     EvolveStateTooLargeError,
     _check_cas_and_guards,
+    _looks_like_http_error_envelope,
     _parse_iso_utc,
     _utc_now,
     compute_state_sha256_and_etag,
@@ -210,7 +212,58 @@ class RestEvolveStateStore:
         except ValueError:
             schema_version = 1
         updated_at = _parse_iso_utc(resp_headers.get("X-Updated-At")) or _utc_now()
-        ctype = (resp_headers.get("Content-Type") or "application/json").split(";", 1)[0].strip()
+        ctype = (resp_headers.get("Content-Type") or "application/json").split(";", 1)[0].strip().lower()
+        if ctype in ("text/html", "application/problem+json"):
+            raise EvolveStateDecodeError(
+                f"远端状态 {ns} 返回不支持的 Content-Type={ctype}（请检查服务端 HTTP 状态码与路由映射）。",
+                runtime_key=rk,
+                namespace=ns,
+                content_type=ctype,
+            )
+        if body.strip():
+            jsonl_expected: dict[str, tuple[str, ...]] = {
+                "trace_pool": ("case_id", "caseId"),
+                "experience_library": ("kind", "entry_id", "checkpoint_id"),
+            }
+            json_expected: dict[str, tuple[str, ...]] = {
+                "trace_cursor": (rk, f"{rk}::{ts}", "cursor", "last_cursor", "version", "entries"),
+                "review_cursor": ("since", "processed", "cursor", "last_cursor", "version", "entries"),
+                "epoch_meta": (
+                    "epoch_id",
+                    "runtime_key",
+                    "app_version",
+                    "app_base_commit",
+                    "initial_commit",
+                    "version",
+                    "entries",
+                ),
+            }
+            if ns in jsonl_expected and ctype == "application/json":
+                try:
+                    parsed_body = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed_body = None
+                if _looks_like_http_error_envelope(parsed_body, expected_keys=jsonl_expected[ns]):
+                    raise EvolveStateDecodeError(
+                        f"远端状态 {ns} 返回 Content-Type={ctype} 且主体疑似 HTTP 错误信封；"
+                        "请检查服务端 HTTP 状态码与 Content-Type（例如 404 被误降级为 HTTP 200）。",
+                        runtime_key=rk,
+                        namespace=ns,
+                        content_type=ctype,
+                    )
+            elif ns in json_expected and ctype.endswith("json"):
+                try:
+                    parsed_body = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed_body = None
+                if _looks_like_http_error_envelope(parsed_body, expected_keys=json_expected[ns]):
+                    raise EvolveStateDecodeError(
+                        f"远端状态 {ns} 返回主体疑似 HTTP 错误信封；"
+                        "请检查服务端 HTTP 状态码与 Content-Type（例如 404 被误降级为 HTTP 200）。",
+                        runtime_key=rk,
+                        namespace=ns,
+                        content_type=ctype,
+                    )
         return EvolveStateObject(
             runtime_key=rk,
             tenant_scope=ts,

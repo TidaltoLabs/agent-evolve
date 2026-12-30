@@ -572,14 +572,21 @@ def _build_valid_json_objects(
     return valid_objects
 
 
-def _parse_json_dict_strict(raw: str, err_prefix: str) -> dict[str, Any] | None:
+def _parse_json_dict_strict(
+    raw: str,
+    err_prefix: str,
+    *,
+    reraise_recursion: bool = True,
+) -> dict[str, Any] | None:
     """严格尝试解析整段 JSON 对象；超深嵌套或合法非 `dict` 抛 `ValueError`，语法错返回 `None`。"""
     if raw and raw[0] in ("{", "["):
         _check_json_depth_limit(raw)
     try:
         parsed = json.loads(raw)
     except RecursionError as exc:
-        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
+        if reraise_recursion:
+            raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
+        return None
     except ValueError:
         return None
     if isinstance(parsed, dict):
@@ -588,7 +595,9 @@ def _parse_json_dict_strict(raw: str, err_prefix: str) -> dict[str, Any] | None:
 
 
 def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
-    return _parse_json_dict_strict(text, "JSON 解析结果")
+    # 先经 _check_json_depth_limit 拦截深度 > 1000；若深度 <= 1000 仍因 Python 3.10/3.11/3.13
+    # 栈余量触发 RecursionError，则回落线性扫描器处理畸形前缀+合法尾对象
+    return _parse_json_dict_strict(text, "JSON 解析结果", reraise_recursion=False)
 
 
 def _try_parse_fence_dict(text: str, body_start: int, close_idx: int) -> dict[str, Any] | None:

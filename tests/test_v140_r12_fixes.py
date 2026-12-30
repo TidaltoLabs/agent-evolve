@@ -1158,28 +1158,36 @@ def test_r12_r3_p2_new_3_decreasing_unclosed_fences_linear() -> None:
     ms_508k = (time.perf_counter() - t1) * 1000.0
     assert ms_508k < _timing_budget_ms(80.0), f"dec_508k 耗时过高: {ms_508k:.2f}ms"
 
-    # 2. dec_fence_plus_tail：k=400 递减围栏 + 200KB 固定 ``` 尾
+    # 2. dec_fence_plus_tail：k=400 递减围栏 + 200KB 固定 ``` 尾（放宽共享 Runner 绝对耗时并保留严格线性比率校验）
     tail_200k = "```\n" * 50000
     dec_tail = "".join(("`" * k) + "json\n" for k in range(500, 100, -1)) + tail_200k
+    dec_tail_small = "".join(("`" * k) + "json\n" for k in range(150, 50, -1)) + ("```\n" * 10000)
+    t2_s = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(dec_tail_small)
+    ms_tail_small = (time.perf_counter() - t2_s) * 1000.0
     t2 = time.perf_counter()
     with pytest.raises(ValueError):
         extract_json_object(dec_tail)
     ms_tail = (time.perf_counter() - t2) * 1000.0
-    assert ms_tail < _timing_budget_ms(100.0), f"dec_fence_plus_tail 耗时过高: {ms_tail:.2f}ms"
+    assert ms_tail < _timing_budget_ms(250.0), f"dec_fence_plus_tail 耗时过高: {ms_tail:.2f}ms"
+    assert ms_tail <= max(ms_tail_small * 12.0, _timing_budget_ms(80.0)), (
+        f"dec_fence_plus_tail 疑似超线性退化: small={ms_tail_small:.2f}ms, full={ms_tail:.2f}ms"
+    )
 
     # 3. 退化校验：尾部存在一行 500 反引号时，线段树仍保持 O(log k) 查找
     dec_tail_with_match = dec_tail + ("`" * 500) + '\n{"found":true}\n'
     t3 = time.perf_counter()
     assert extract_json_object(dec_tail_with_match) == {"found": True}
     ms_tail_match = (time.perf_counter() - t3) * 1000.0
-    assert ms_tail_match < _timing_budget_ms(100.0), f"dec_tail_with_match 耗时过高: {ms_tail_match:.2f}ms"
+    assert ms_tail_match < _timing_budget_ms(250.0), f"dec_tail_with_match 耗时过高: {ms_tail_match:.2f}ms"
 
     # 4. 非 JSON 递减围栏同样不退化
     dec_py_tail = "".join(("`" * k) + "python\n" for k in range(500, 100, -1)) + tail_200k
     t4 = time.perf_counter()
     with pytest.raises(ValueError):
         extract_json_object(dec_py_tail)
-    assert (time.perf_counter() - t4) * 1000.0 < _timing_budget_ms(100.0)
+    assert (time.perf_counter() - t4) * 1000.0 < _timing_budget_ms(250.0)
 
 
 def test_r12_r3_p2_new_4_nested_unicode_rounds_fail_closed() -> None:

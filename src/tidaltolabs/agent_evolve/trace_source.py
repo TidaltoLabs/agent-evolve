@@ -235,6 +235,7 @@ class RestTraceSourceConfig:
     max_response_bytes: int = 16 * 1024 * 1024
     page_size: int = 50
     max_pages: int = 100
+    cursor_commit_every_pages: int = 1
     timeout_sec: float = 30.0
     max_retries: int = 4
     backoff_base_sec: float = 0.25
@@ -260,6 +261,12 @@ class RestTraceSourceConfig:
             raise ValueError("page_size 必须 >= 1")
         if self.max_pages < 1:
             raise ValueError("max_pages 必须 >= 1")
+        if (
+            isinstance(self.cursor_commit_every_pages, bool)
+            or not isinstance(self.cursor_commit_every_pages, int)
+            or self.cursor_commit_every_pages < 1
+        ):
+            raise ValueError("cursor_commit_every_pages 必须为 >= 1 的整数")
         if self.max_retries < 0:
             raise ValueError("max_retries 不能为负数")
 
@@ -659,28 +666,73 @@ class RestTraceSource:
 
         collected: list[TraceCase] = []
         seen_cursors: set[str] = set()
-        for _ in range(self.config.max_pages):
-            remaining = None if max_cases is None else max(0, max_cases - len(collected))
-            if remaining == 0:
-                break
-            req_limit = self.config.page_size if remaining is None else min(self.config.page_size, remaining)
-            page = await self.fetch_page(cursor=current_cursor, limit=req_limit)
-            collected.extend(page.cases)
-            if page.next_cursor and page.next_cursor in seen_cursors:
-                break
-            if page.next_cursor:
-                seen_cursors.add(page.next_cursor)
-            current_cursor = page.next_cursor
-            if persist_cursor and self._cursor_store is not None and current_cursor is not None:
-                await maybe_await(
-                    self._cursor_store.save_cursor(
-                        self.config.runtime_key,
-                        current_cursor,
-                        tenant_scope=self.config.tenant_scope,
+        pages_fetched = 0
+        last_success_cursor: str | None = None
+        last_committed_cursor: str | None = None
+        commit_every = self.config.cursor_commit_every_pages
+        failed = False
+        try:
+            for _ in range(self.config.max_pages):
+                remaining = None if max_cases is None else max(0, max_cases - len(collected))
+                if remaining == 0:
+                    break
+                req_limit = self.config.page_size if remaining is None else min(self.config.page_size, remaining)
+                page = await self.fetch_page(cursor=current_cursor, limit=req_limit)
+                collected.extend(page.cases)
+                pages_fetched += 1
+                if page.next_cursor and page.next_cursor in seen_cursors:
+                    break
+                if page.next_cursor:
+                    seen_cursors.add(page.next_cursor)
+                    last_success_cursor = page.next_cursor
+                current_cursor = page.next_cursor
+                if (
+                    persist_cursor
+                    and self._cursor_store is not None
+                    and last_success_cursor is not None
+                    and last_success_cursor != last_committed_cursor
+                    and pages_fetched % commit_every == 0
+                ):
+                    await maybe_await(
+                        self._cursor_store.save_cursor(
+                            self.config.runtime_key,
+                            last_success_cursor,
+                            tenant_scope=self.config.tenant_scope,
+                        )
                     )
-                )
-            if not page.has_more or not current_cursor:
-                break
+                    last_committed_cursor = last_success_cursor
+                if not page.has_more or not current_cursor:
+                    break
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if (
+                persist_cursor
+                and self._cursor_store is not None
+                and last_success_cursor is not None
+                and last_success_cursor != last_committed_cursor
+            ):
+                if failed:
+                    # 异常退出时尽最大努力落盘最后一个成功页游标，避免掩盖原始 fetch 异常
+                    try:
+                        await maybe_await(
+                            self._cursor_store.save_cursor(
+                                self.config.runtime_key,
+                                last_success_cursor,
+                                tenant_scope=self.config.tenant_scope,
+                            )
+                        )
+                    except Exception:
+                        pass
+                else:
+                    await maybe_await(
+                        self._cursor_store.save_cursor(
+                            self.config.runtime_key,
+                            last_success_cursor,
+                            tenant_scope=self.config.tenant_scope,
+                        )
+                    )
         return collected
 
 

@@ -13,8 +13,10 @@ from tidaltolabs.agent_eval import sanitize_verdict_markers as _sanitize_verdict
 from tidaltolabs.agent_evolve._state_core import (
     _MAX_CAS_RETRIES,
     EvolveStateConflictError,
+    EvolveStateDecodeError,
     EvolveStateObject,
     EvolveStateStore,
+    _looks_like_http_error_envelope,
     _parse_iso_utc,
     _utc_now_iso,
     validate_state_namespace,
@@ -146,22 +148,85 @@ class StateStoreTracePoolStore:
         self.namespace = validate_state_namespace(namespace)
 
     @staticmethod
-    def _decode_jsonl(payload: bytes | None) -> list[TraceCase]:
+    def _decode_jsonl(
+        payload: bytes | None,
+        *,
+        runtime_key: str | None = None,
+        namespace: str | None = None,
+        content_type: str | None = None,
+    ) -> list[TraceCase]:
         if not payload:
             return []
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise EvolveStateDecodeError(
+                f"trace_pool 载荷 UTF-8 解码失败: {exc}",
+                runtime_key=runtime_key,
+                namespace=namespace,
+                content_type=content_type,
+            ) from exc
+        stripped = text.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("{"):
+            try:
+                whole = json.loads(stripped)
+            except ValueError:
+                whole = None
+            if _looks_like_http_error_envelope(whole, expected_keys=("case_id", "caseId")):
+                raise EvolveStateDecodeError(
+                    "trace_pool 载荷疑似 HTTP 错误信封而非 JSONL 样本；请检查服务端 HTTP 状态码与 Content-Type。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
         cases: list[TraceCase] = []
-        for raw_line in payload.decode("utf-8").splitlines():
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
-            item = json.loads(line)
-            if isinstance(item, dict):
-                cases.append(TraceCase.from_dict(item))
+            try:
+                item = json.loads(line)
+            except ValueError as exc:
+                raise EvolveStateDecodeError(
+                    f"trace_pool 第 {line_no} 行 JSON 解析失败: {exc}",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                ) from exc
+            if not isinstance(item, dict):
+                raise EvolveStateDecodeError(
+                    f"trace_pool 第 {line_no} 行必须为 JSON 对象，实际为 {type(item).__name__}。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
+            if (
+                "case_id" not in item
+                and "caseId" not in item
+                and _looks_like_http_error_envelope(item, expected_keys=("case_id", "caseId"))
+            ):
+                raise EvolveStateDecodeError(
+                    f"trace_pool 第 {line_no} 行疑似 HTTP 错误信封（缺 case_id）；"
+                    "请检查服务端 HTTP 状态码与 Content-Type。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
+            cases.append(TraceCase.from_dict(item))
         return cases
 
     async def load(self) -> list[TraceCase]:
         obj = await self._store.get_state(self.runtime_key, self.namespace, tenant_scope=self.tenant_scope)
-        return self._decode_jsonl(obj.payload if obj is not None else None)
+        if obj is None:
+            return []
+        return self._decode_jsonl(
+            obj.payload,
+            runtime_key=self.runtime_key,
+            namespace=self.namespace,
+            content_type=obj.content_type,
+        )
 
     async def add_cases(self, cases: Sequence[TraceCase]) -> list[TraceCase]:
         final_holder: list[TraceCase] = []

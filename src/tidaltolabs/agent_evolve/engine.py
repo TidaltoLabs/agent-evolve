@@ -617,10 +617,17 @@ class EvolveEngine:
                 attribution="no_observed_effect",
             )
 
-        def _score_outcome(item: ProposalOutcome) -> tuple[float, float, float]:
+        def _rank_delta(val: float | None) -> tuple[int, float]:
+            return (1, val) if val is not None else (0, -1.0)
+
+        def _score_outcome(item: ProposalOutcome) -> tuple[tuple[int, float], tuple[int, float], tuple[int, float]]:
             assert item.gate_verdict is not None
             d = item.gate_verdict.deltas
-            return (d["holdout"], d["diag"], d["regression"])
+            return (
+                _rank_delta(d.get("holdout")),
+                _rank_delta(d.get("diag")),
+                _rank_delta(d.get("regression")),
+            )
 
         winner = max(accepted, key=_score_outcome)
         winner_prop = proposal_map[winner.proposal_id]
@@ -676,7 +683,11 @@ class EvolveEngine:
         )
 
         deltas = winner.gate_verdict.deltas
-        attribution: AttributionStatus = "helped" if deltas["diag"] > 0 else "no_observed_effect"
+        diag_delta = deltas.get("diag")
+        attribution: AttributionStatus = (
+            "helped" if (diag_delta is not None and diag_delta > 0) else "no_observed_effect"
+        )
+        non_null_deltas = {k: v for k, v in deltas.items() if v is not None}
         domain = winner_prop.domain or self.config.domain
         await maybe_await(
             self.library.record_entry(
@@ -689,7 +700,7 @@ class EvolveEngine:
                     dimension=winner.dimension,
                     summary=winner_prop.rationale or f"{winner.dimension} 候选通过三集门禁",
                     evidence_refs=(f"archive:{archive_result.sha256[:12]}", f"tag:{commit_result.tag_name}"),
-                    metric_deltas=deltas,
+                    metric_deltas=non_null_deltas,
                 )
             )
         )

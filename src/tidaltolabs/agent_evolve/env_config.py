@@ -128,7 +128,14 @@ def _parse_optional_int(raw: str | None, *, name: str, minimum: int = 0) -> int 
     return value
 
 
-def _parse_optional_float(raw: str | None, *, name: str, minimum: float = 0.0) -> float | None:
+def _parse_optional_float(
+    raw: str | None,
+    *,
+    name: str,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+    exclusive_min: bool = False,
+) -> float | None:
     if raw is None or not raw.strip():
         return None
     try:
@@ -137,8 +144,13 @@ def _parse_optional_float(raw: str | None, *, name: str, minimum: float = 0.0) -
         raise ValueError(f"环境变量 {name} 必须为浮点数") from exc
     if not math.isfinite(value):
         raise ValueError(f"环境变量 {name} 必须为有限浮点数")
-    if value < minimum:
+    if exclusive_min:
+        if value <= minimum:
+            raise ValueError(f"环境变量 {name} 必须 > {minimum}")
+    elif value < minimum:
         raise ValueError(f"环境变量 {name} 必须 >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"环境变量 {name} 必须 <= {maximum}")
     return value
 
 
@@ -159,9 +171,16 @@ class EvolveEnvSettings:
     strong_llm_base_url: str = ""
     strong_llm_model: str = ""
     strong_llm_api_key: str = field(default="", repr=False)
+    strong_llm_max_tokens: int | None = None
+    diagnoser_max_tokens: int | None = None
+    proposer_max_tokens: int | None = None
+    judge_max_tokens: int | None = None
     probe_llm_base_url: str = ""
     probe_llm_model: str = ""
     probe_llm_api_key: str = field(default="", repr=False)
+    probe_max_tokens: int | None = None
+    probe_temperature: float | None = None
+    probe_top_p: float | None = None
     max_tokens: int | None = 200_000
     max_usd: float | None = 5.0
     max_calls: int | None = 200
@@ -192,6 +211,29 @@ class EvolveEnvSettings:
                     validate_internal_base_url(url, allow_insecure_http=self.allow_insecure_http)
                 except ValueError as exc:
                     raise ValueError(f"{label} 校验失败: {exc}") from exc
+        for name, tok in (
+            ("EVOLVE_STRONG_LLM_MAX_TOKENS", self.strong_llm_max_tokens),
+            ("EVOLVE_DIAGNOSER_MAX_TOKENS", self.diagnoser_max_tokens),
+            ("EVOLVE_PROPOSER_MAX_TOKENS", self.proposer_max_tokens),
+            ("EVOLVE_JUDGE_MAX_TOKENS", self.judge_max_tokens),
+            ("EVOLVE_PROBE_MAX_TOKENS", self.probe_max_tokens),
+        ):
+            if tok is not None and (isinstance(tok, bool) or not isinstance(tok, int) or tok < 1):
+                raise ValueError(f"{name} 必须为 >= 1 的非布尔整数")
+        if self.probe_temperature is not None and (
+            isinstance(self.probe_temperature, bool)
+            or not isinstance(self.probe_temperature, (int, float))
+            or not math.isfinite(self.probe_temperature)
+            or not (0.0 <= float(self.probe_temperature) <= 2.0)
+        ):
+            raise ValueError("EVOLVE_PROBE_TEMPERATURE 必须为有限数值且位于 [0.0, 2.0]")
+        if self.probe_top_p is not None and (
+            isinstance(self.probe_top_p, bool)
+            or not isinstance(self.probe_top_p, (int, float))
+            or not math.isfinite(self.probe_top_p)
+            or not (0.0 < float(self.probe_top_p) <= 1.0)
+        ):
+            raise ValueError("EVOLVE_PROBE_TOP_P 必须为有限数值且位于 (0.0, 1.0]")
 
 
 def load_evolve_env_config(
@@ -233,6 +275,31 @@ def load_evolve_env_config(
     max_cases = _parse_optional_int(env.get("EVOLVE_MAX_CASES"), name="EVOLVE_MAX_CASES", minimum=1)
     min_new_cases = _parse_optional_int(env.get("EVOLVE_MIN_NEW_CASES"), name="EVOLVE_MIN_NEW_CASES", minimum=0)
     min_pool_size = _parse_optional_int(env.get("EVOLVE_MIN_POOL_SIZE"), name="EVOLVE_MIN_POOL_SIZE", minimum=0)
+    strong_max_tokens = _parse_optional_int(
+        env.get("EVOLVE_STRONG_LLM_MAX_TOKENS"), name="EVOLVE_STRONG_LLM_MAX_TOKENS", minimum=1
+    )
+    diagnoser_max_tokens = _parse_optional_int(
+        env.get("EVOLVE_DIAGNOSER_MAX_TOKENS"), name="EVOLVE_DIAGNOSER_MAX_TOKENS", minimum=1
+    )
+    proposer_max_tokens = _parse_optional_int(
+        env.get("EVOLVE_PROPOSER_MAX_TOKENS"), name="EVOLVE_PROPOSER_MAX_TOKENS", minimum=1
+    )
+    judge_max_tokens = _parse_optional_int(
+        env.get("EVOLVE_JUDGE_MAX_TOKENS"), name="EVOLVE_JUDGE_MAX_TOKENS", minimum=1
+    )
+    probe_max_tokens = _parse_optional_int(
+        env.get("EVOLVE_PROBE_MAX_TOKENS"), name="EVOLVE_PROBE_MAX_TOKENS", minimum=1
+    )
+    probe_temperature = _parse_optional_float(
+        env.get("EVOLVE_PROBE_TEMPERATURE"), name="EVOLVE_PROBE_TEMPERATURE", minimum=0.0, maximum=2.0
+    )
+    probe_top_p = _parse_optional_float(
+        env.get("EVOLVE_PROBE_TOP_P"),
+        name="EVOLVE_PROBE_TOP_P",
+        minimum=0.0,
+        maximum=1.0,
+        exclusive_min=True,
+    )
 
     return EvolveEnvSettings(
         runtime_key=env.get("EVOLVE_RUNTIME_KEY", "").strip(),
@@ -248,9 +315,16 @@ def load_evolve_env_config(
         strong_llm_base_url=env.get("EVOLVE_STRONG_LLM_BASE_URL", "").strip(),
         strong_llm_model=env.get("EVOLVE_STRONG_LLM_MODEL", "").strip(),
         strong_llm_api_key=env.get("EVOLVE_STRONG_LLM_API_KEY", ""),
+        strong_llm_max_tokens=strong_max_tokens,
+        diagnoser_max_tokens=diagnoser_max_tokens,
+        proposer_max_tokens=proposer_max_tokens,
+        judge_max_tokens=judge_max_tokens,
         probe_llm_base_url=env.get("EVOLVE_PROBE_LLM_BASE_URL", "").strip(),
         probe_llm_model=env.get("EVOLVE_PROBE_LLM_MODEL", "").strip(),
         probe_llm_api_key=env.get("EVOLVE_PROBE_LLM_API_KEY", ""),
+        probe_max_tokens=probe_max_tokens,
+        probe_temperature=probe_temperature,
+        probe_top_p=probe_top_p,
         max_tokens=200_000 if max_tokens is None else max_tokens,
         max_usd=5.0 if max_usd is None else max_usd,
         max_calls=200 if max_calls is None else max_calls,

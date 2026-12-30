@@ -209,6 +209,11 @@ def summarize_proposal_outcome(
     return summary
 
 
+def _rank_optional_score(value: float | None) -> tuple[int, float]:
+    """将可空得分/差值映射为严格全序键（真实数值恒优于 `None`，绝不将 `None` 伪装为 `0.0`）。"""
+    return (1, value) if value is not None else (0, -1.0)
+
+
 def pick_best_candidate_eval(outcomes: Sequence[ProposalOutcome]) -> ThreeSetEvaluation | None:
     """按 `(holdout, diag, regression)` 通过率从已产出评估的提案中选取代表候选；无则返回 `None`。"""
     candidates = [o.evaluation for o in outcomes if o.evaluation is not None]
@@ -216,7 +221,11 @@ def pick_best_candidate_eval(outcomes: Sequence[ProposalOutcome]) -> ThreeSetEva
         return None
     return max(
         candidates,
-        key=lambda ev: (ev.holdout.pass_rate, ev.diag.pass_rate, ev.regression.pass_rate),
+        key=lambda ev: (
+            _rank_optional_score(ev.holdout.pass_rate),
+            _rank_optional_score(ev.diag.pass_rate),
+            _rank_optional_score(ev.regression.pass_rate),
+        ),
     )
 
 
@@ -236,7 +245,10 @@ def _select_representative_verdict(result: EvolveResult) -> tuple[Any | None, bo
     rep_pool = overfit_verdicts if overfit_verdicts else gated_verdicts
     rep_verdict = max(
         rep_pool,
-        key=lambda v: (v.deltas.get("holdout", 0.0), v.deltas.get("diag", 0.0)),
+        key=lambda v: (
+            _rank_optional_score(v.deltas.get("holdout")),
+            _rank_optional_score(v.deltas.get("diag")),
+        ),
     )
     return rep_verdict, bool(overfit_verdicts)
 
