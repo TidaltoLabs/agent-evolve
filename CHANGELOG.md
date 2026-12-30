@@ -2,6 +2,26 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.4.1] - 2026-12-30
+
+### 新增与增强
+- **F2（`None != 0` 全链路空安全）**：`OfflineThreeSetEvaluator.evaluate_set` 在空样本集或存在 `ungraded` 时严守 `pass_rate=None`（绝不伪造 `0.0`）；`_summary_helpers.py` 与 `engine.py` 对可空 `pass_rate` / delta 执行空安全排序、判空与过滤，保持 `ExperienceEntry.metric_deltas` 1.x 兼容。
+- **F3（URL 安全归一化与槽位/角色级生成参数）**：新增导出 `normalize_openai_compat_url`，通过循环 `unquote` 防穿越校验与幂等 `/v1` 归一化杜绝反代路径重复拼接与绕过；`StrongLlmSlotConfig` / `ProbeLlmSlotConfig` 新增可选 `max_tokens`、`temperature`、`top_p` 及角色级 `*_max_tokens`（含 `env_config.py` / `app.py` 7 项环境变量透传）。
+- **F4（状态解码防护与游标批写）**：新增导出 `EvolveStateDecodeError`（HTTP 502 / `STATE_PAYLOAD_DECODE_ERROR`），拒收 `text/html`、`application/problem+json` 及疑似 HTTP 错误信封载荷；`RestTraceSourceConfig` 新增 `cursor_commit_every_pages=1`，支持按页批写游标并在 `finally` 落盘最后成功页。
+
+### 修复与加固（CI 稳定性 + R13 2 P1 + 4 P2 核销）
+- **CI 递归与性能稳定性**：`_json_scan_helpers.py` 的 `_try_parse_whole_json_dict` 与 `_try_parse_fence_dict` 在深度 `<= 1000` 遇 `RecursionError` 时统一回落线性扫描器；放宽 `tests/test_v140_r12_fixes.py` 中 `dec_fence_plus_tail` 绝对耗时阈值并补强线性比率断言。
+- **R13 红队审计全量核销**：
+  - **[P1-1]** `normalize_openai_compat_url` 循环 `unquote`（上限 8 轮）拦截编码/解码穿越片段（`%2e/%2f/%5c/%25`、`..`、`//`、`\`、控制符），补齐 `base_path.endswith(ep)` 与 `ep=='/v1'` 幂等归一化。
+  - **[P1-2]** `OfflineThreeSetEvaluator` 在 `on_judge_error='ungraded'` 下只要 `ungraded_count > 0`（全或部分 `ungraded`）即 Fail-Closed 返回 `pass_rate=None`、`passed_count=None`、`sample_size=len(cases)`，杜绝分母剔除绕过。
+  - **[P2-2]** `_state_core` / `_state_adapters` / `_state_bridges` 统一 `utf-8-sig` 解码剥离 BOM，扩展错误信封识别（4xx/5xx `status`/`statusCode`+消息键、纯 `{"detail": str}`、`x-ndjson`/`ndjson`/`text/plain` 单行错误信封），并补齐 `StateStoreExperienceLibrary._decode_records` 的 `EvolveStateDecodeError` 防护。
+  - **[P2-3]** `fetch_all` 将非空初始游标预置 `seen_cursors`，且 `save_cursor` 自身抛错时不再于 `finally` 重复提交。
+  - **[P2-4]** `EvolveLlmRouter.complete` 对直传 `max_tokens`/`temperature`/`top_p` 与 `extra_body['top_p']` 执行严格范围校验，显式 `top_p=None` 自动剥离。
+  - **[P2-6]** `_try_parse_fence_dict` 开启 `reraise_recursion=False`，覆盖围栏 JSON 递归回落边界。
+
+### 变更
+- 锁步升版至 `1.4.1`，对齐全部 5 条 `tidaltolabs-*` 依赖边界（`protocol`、`llm`、`core`、`eval` 及 optional `runtime`）至 `>=1.4.1,<2.0`，同步更新 `templates/Dockerfile.evolve` 默认版本至 `1.4.1`。
+
 ## [1.4.0] - 2026-12-30
 
 ### 新增与架构解耦（M54a / M54b）
