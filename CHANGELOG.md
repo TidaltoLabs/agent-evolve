@@ -2,6 +2,18 @@
 
 本文件记录 `tidaltolabs-agent-evolve` 的重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范（PEP 440 预发布映射）。
 
+## [1.5.0] - 2026-12-30
+
+### 新增与增强
+- **G2（常驻提示词口径与 6 项顶层汇总指标）**：在 `_summary_helpers.py` 新增并导出 `compute_always_on_prompt_chars`（优先按 `surface_spec.always_on_keys` 去重累加，未配置时回落全量 `system_prompts`）；`build_unified_eval_summary` 新增可选参数 `surface_spec` 透传至 `compute_always_on_prompt_chars` 与 `worker.py` 口径保持一致；`build_unified_eval_summary` 与 `build_archive_payloads` 统一写入 `diag_score`、`regression_score`、`holdout_score`、`tool_error_rate`、`avg_steps`、`prompt_chars` 6 项顶层汇总指标（未评严格保留 `None`）；`_engine_helpers`、`engine` 与 `worker` 统一按常驻口径计算并透传 `prompt_chars` 至 `eval_report.json`、`eval_summary` 与 `EvolveStageEvent`（移除 `worker._count_prompt_chars`）。
+- **G4（三级槽位参数继承与计时抖动修复）**：`StrongLlmSlotConfig.for_role` 实现 `override -> role_max -> self` 三级 `max_tokens` / `temperature` / `top_p` 继承（使用 `dataclasses.replace` 返回新实例，不突变原对象）；`tests/test_v132_enhancements.py` 的 `test_r11_round2_linear_brace_matching_no_quadratic` 接入 `_timing_budget_ms` 覆盖率倍率放宽，消除 CI 计时抖动。
+
+### 修复（R14）
+- **R14-PY-P1-05（空样本与零步数严格 `None != 0`）**：`ProbeResult.avg_steps`、`ThreeSetEvaluation.tool_error_rate` 与 `avg_steps` 类型放宽为 `float | None` 且默认 `None`；`evaluator.py` / `probe_runner.py` 在空样本或无有效步数（`step_total == 0` / `total_steps == 0`）时严格返回 `None` 而非 `0.0`，有有效步数且零错误时仍正常返回 `0.0`。
+
+### 变更
+- 锁步升版至 `1.5.0`，对齐全部 5 条 `tidaltolabs-*` 依赖边界（`protocol`、`llm`、`core`、`eval` 及 optional `runtime`）至 `>=1.5.0,<2.0`，同步更新 `src/tidaltolabs/agent_evolve/__init__.py` 与 `templates/Dockerfile.evolve` 默认版本至 `1.5.0`。
+
 ## [1.4.1] - 2026-12-30
 
 ### 新增与增强
