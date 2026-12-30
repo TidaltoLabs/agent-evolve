@@ -24,6 +24,7 @@ from tidaltolabs.agent_evolve._summary_helpers import (
 from tidaltolabs.agent_evolve.control_plane import CheckpointPublisher, ReviewFeedbackSyncer
 from tidaltolabs.agent_evolve.engine import EvolveEngine, EvolveResult
 from tidaltolabs.agent_evolve.epoch_git import EpochGitWorkspace
+from tidaltolabs.agent_evolve.state_store import EvolveStateConflictError
 from tidaltolabs.agent_evolve.target import TraceCase, compute_dataset_sha256, validate_tenant_scope
 from tidaltolabs.agent_evolve.trace_source import (
     AuthMode,
@@ -134,6 +135,7 @@ class WorkerRunOutcome:
     result: EvolveResult | None = None
     error_message: str | None = None
     budget_exceeded: bool = False
+    state_conflict: bool = False
     events: tuple[EvolveStageEvent, ...] = ()
 
 
@@ -409,6 +411,7 @@ class EvolveWorker:
             )
         except Exception as exc:
             snap = budget.snapshot()
+            is_conflict = isinstance(exc, EvolveStateConflictError)
             await self._emit(
                 events,
                 EvolveStageEvent(
@@ -431,6 +434,7 @@ class EvolveWorker:
                 result=None,
                 error_message=str(exc),
                 budget_exceeded=False,
+                state_conflict=is_conflict,
                 events=tuple(events),
             )
 

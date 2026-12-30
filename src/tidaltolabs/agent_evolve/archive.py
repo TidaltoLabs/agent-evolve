@@ -572,6 +572,9 @@ class CheckpointArchiver:
                         if len(data) != member.size or len(data) > self._max_member_bytes:
                             raise CheckpointArchiveError(f"归档文件长度异常: {norm!r}")
                         file_bytes[norm] = data
+                # 排空 gzip 尾部至 EOF，强制校验 CRC32 / ISIZE trailer 防尾部篡改绕过
+                while bounded.read(65536):
+                    pass
         except (tarfile.TarError, EOFError, zlib.error) as exc:
             raise CheckpointArchiveError(f"无效的 tar.gz 归档文件: {exc}") from exc
         except OSError as exc:
