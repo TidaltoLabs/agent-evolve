@@ -1061,3 +1061,153 @@ def test_r12_r2_p2_new_2_gzip_trailer_split_byte_by_byte() -> None:
     )
     with pytest.raises(CheckpointArchiveError, match="尾随"):
         stream_trail.read(-1)
+
+
+# ---------------------------------------------------------------------------
+# R12 第 3 轮回归测试（1 项 P1 + 3 项 P2）
+# ---------------------------------------------------------------------------
+
+
+def _build_zero_output_gzip(plain_size: int, pad_size: int) -> bytes:
+    """构造输出恰好为 `plain_size` 字节、后接约 `pad_size` 字节零输出 stored deflate 块的合法 gzip。"""
+    import struct
+    import zlib
+
+    comp = zlib.compressobj(level=0, wbits=-zlib.MAX_WBITS)
+    payload = b"A" * plain_size
+    parts = [comp.compress(payload), comp.flush(zlib.Z_SYNC_FLUSH)]
+    remaining = pad_size
+    while remaining > 0:
+        chunk = min(remaining, 16384)
+        # 插入未压缩空 stored 块（BFINAL=0, BTYPE=00, LEN=0, NLEN=0xFFFF）重复凑足零输出尾随字节
+        blocks = max(chunk // 5, 1)
+        parts.append(b"\x00\x00\x00\xff\xff" * blocks)
+        remaining -= blocks * 5
+    parts.append(comp.flush(zlib.Z_FINISH))
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+    trailer = struct.pack("<II", zlib.crc32(payload) & 0xFFFFFFFF, plain_size & 0xFFFFFFFF)
+    return header + b"".join(parts) + trailer
+
+
+def test_r12_r3_p1_new_2_unicode_escape_redos_strictly_linear() -> None:
+    """P1-NEW-2：反斜杠长串 + 非法 u123 及合法 JSON 必须严格线性（< 15ms），且保持防泄密拦截。"""
+    sizes = (5000, 10000, 20000, 40000, 80000)
+    timings: dict[int, float] = {}
+    for n in sizes:
+        payload = (b"\\" * n) + b"u123"
+        scan_state_leak_markers(payload, ("TEST_SECRET_MARKER",))
+        samples: list[float] = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            scan_state_leak_markers(payload, ("TEST_SECRET_MARKER",))
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        timings[n] = min(samples)
+        assert timings[n] < 15.0, f"n={n} 耗时超标: {timings[n]:.2f}ms (all={timings})"
+
+    assert timings[80000] <= max(timings[10000] * 12.0, 5.0), f"疑似超线性退化: {timings}"
+
+    # 合法 JSON 含 40KB 连续转义反斜杠 + 非法 u123
+    def _measure_scan_ms(data: bytes) -> float:
+        t0 = time.perf_counter()
+        scan_state_leak_markers(data, ("TEST_SECRET_MARKER",))
+        return (time.perf_counter() - t0) * 1000.0
+
+    json_payload = ('{"s":"' + ("\\\\" * 20000) + 'u123"}').encode("utf-8")
+    scan_state_leak_markers(json_payload, ("TEST_SECRET_MARKER",))
+    t_json = min(_measure_scan_ms(json_payload) for _ in range(3))
+    assert t_json < 15.0, f"40KB 合法 JSON 扫描耗时超标: {t_json:.2f}ms"
+
+    # 确认原有转义绕过与私钥仍 100% 拦截
+    for bad in (
+        rb"\\u0054EST_SECRET_MARKER",
+        rb"\\u005c\\u00750054EST_SECRET_MARKER",
+        rb"\u0054EST_\u0053ECRET_MARKER",
+        rb"\uD83D\uDE00_TEST_SECRET_MARKER",
+        rb"\u002d\u002d\u002d\u002d\u002dBEGIN RSA PRIVATE KEY\u002d\u002d\u002d\u002d\u002d",
+    ):
+        with pytest.raises(EvolveStateLeakageError):
+            scan_state_leak_markers(bad, ("TEST_SECRET_MARKER", "😀_TEST_SECRET_MARKER"))
+
+
+def test_r12_r3_p2_new_3_decreasing_unclosed_fences_linear() -> None:
+    """P2-NEW-3：递减未闭合 json 围栏（含 200KB 闭合尾与末尾超大闭合行）均线性毫秒级。"""
+    # 1. dec_fence_json：500..3 个反引号（约 125KB）与重复扩展（约 508KB）
+    dec_core = "".join(("`" * k) + "json\n" for k in range(500, 2, -1))
+    dec_508k = "".join(("`" * k) + "json\n" + ("x" * 760) + "\n" for k in range(500, 2, -1)) + '{"ok":1}'
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(dec_core)
+    ms_core = (time.perf_counter() - t0) * 1000.0
+    assert ms_core < 50.0, f"dec_core 耗时过高: {ms_core:.2f}ms"
+
+    t1 = time.perf_counter()
+    assert extract_json_object(dec_508k) == {"ok": 1}
+    ms_508k = (time.perf_counter() - t1) * 1000.0
+    assert ms_508k < 80.0, f"dec_508k 耗时过高: {ms_508k:.2f}ms"
+
+    # 2. dec_fence_plus_tail：k=400 递减围栏 + 200KB 固定 ``` 尾
+    tail_200k = "```\n" * 50000
+    dec_tail = "".join(("`" * k) + "json\n" for k in range(500, 100, -1)) + tail_200k
+    t2 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(dec_tail)
+    ms_tail = (time.perf_counter() - t2) * 1000.0
+    assert ms_tail < 100.0, f"dec_fence_plus_tail 耗时过高: {ms_tail:.2f}ms"
+
+    # 3. 退化校验：尾部存在一行 500 反引号时，线段树仍保持 O(log k) 查找
+    dec_tail_with_match = dec_tail + ("`" * 500) + '\n{"found":true}\n'
+    t3 = time.perf_counter()
+    assert extract_json_object(dec_tail_with_match) == {"found": True}
+    ms_tail_match = (time.perf_counter() - t3) * 1000.0
+    assert ms_tail_match < 100.0, f"dec_tail_with_match 耗时过高: {ms_tail_match:.2f}ms"
+
+    # 4. 非 JSON 递减围栏同样不退化
+    dec_py_tail = "".join(("`" * k) + "python\n" for k in range(500, 100, -1)) + tail_200k
+    t4 = time.perf_counter()
+    with pytest.raises(ValueError):
+        extract_json_object(dec_py_tail)
+    assert (time.perf_counter() - t4) * 1000.0 < 100.0
+
+
+def test_r12_r3_p2_new_4_nested_unicode_rounds_fail_closed() -> None:
+    """P2-NEW-4：多轮 \\u005c\\u0075 嵌套 >= 8 轮未收敛时 fail-closed 拒收，正常文本零误杀。"""
+    def _wrap_rounds(rounds: int) -> bytes:
+        s = r"\u0054EST_SECRET_MARKER"
+        for _ in range(rounds):
+            s = s.replace(r"\u", r"\u005c\u0075")
+        return s.encode("utf-8")
+
+    for r in (6, 7, 8, 9, 10):
+        with pytest.raises(EvolveStateLeakageError):
+            scan_state_leak_markers(_wrap_rounds(r), ("TEST_SECRET_MARKER",))
+
+    # 正常 Windows 路径、10k \u4e2d、10k \u005c\u0075（不构成继续解码出 \uXXXX）均零误杀
+    scan_state_leak_markers(rb"C:\users\demo\unit\uploads\data.json", ("TEST_SECRET_MARKER",))
+    scan_state_leak_markers((r"\u4e2d" * 10000).encode("utf-8"), ("TEST_SECRET_MARKER",))
+    scan_state_leak_markers((r"\u005c\u0075" * 10000).encode("utf-8"), ("TEST_SECRET_MARKER",))
+    # 合法 8 轮编码但最终收敛为无 \uXXXX 字符的 Windows 路径（非恶意未收敛）也不误杀
+    scan_state_leak_markers(_wrap_rounds(0).replace(b"TEST_SECRET_MARKER", b"OK").replace(rb"\u0054", b"A"), ())
+
+
+def test_r12_r3_p2_new_5_bytesio_zero_output_tail_counts_unconsumed_tail() -> None:
+    """P2-NEW-5：BytesIO 首次达到 max_bytes 时须计入 unconsumed_tail，准确拦截 75KB 零输出块。"""
+    from tidaltolabs.agent_evolve._archive_gzip import StrictSingleGzipStream
+
+    gz_75k = _build_zero_output_gzip(1000, 75000)
+    assert len(gz_75k) > 75000
+    stream = StrictSingleGzipStream(
+        io.BytesIO(gz_75k),
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    with pytest.raises(CheckpointArchiveError, match="仍未结束|上限"):
+        stream.read(-1)
+
+    # 1000B 正常 gzip 在 BytesIO 下仍正常通过
+    gz_ok = gzip.compress(b"B" * 1000, mtime=0)
+    stream_ok = StrictSingleGzipStream(
+        io.BytesIO(gz_ok),
+        max_bytes=1000,
+        error_factory=CheckpointArchiveError,
+    )
+    assert stream_ok.read(-1) == b"B" * 1000

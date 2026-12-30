@@ -9,8 +9,7 @@ from typing import Any
 
 _PRIVATE_KEY_BYTES_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PRIVATE_KEY_TEXT_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-_UNICODE_ESCAPE_RUN_RE = re.compile(r"(?:\\+u[0-9a-fA-F]{4})+")
-_UNICODE_ESCAPE_TOKEN_RE = re.compile(r"\\+u([0-9a-fA-F]{4})")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _MAX_JSON_SCAN_DEPTH = 32
 _MAX_NESTED_JSON_STRING_DEPTH = 8
 _MAX_UNICODE_UNESCAPE_PASSES = 8
@@ -30,10 +29,69 @@ def _has_marker_text(low_text: str, markers: Sequence[str]) -> bool:
     return False
 
 
-def _decode_unicode_escape_run(match: re.Match[str]) -> str:
-    """将连续的 `\\uXXXX`（含双重转义 `\\\\uXXXX`）序列解码并正确合并 UTF-16 代理对。"""
-    chars = "".join(chr(int(tok.group(1), 16)) for tok in _UNICODE_ESCAPE_TOKEN_RE.finditer(match.group(0)))
-    return chars.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+def _has_unicode_escape(text: str) -> bool:
+    """线性检测文本中是否仍包含至少一处合法 `\\uXXXX` 转义。"""
+    hex_digits = _HEX_DIGITS
+    length = len(text)
+    pos = 0
+    while True:
+        idx = text.find("\\u", pos)
+        if idx == -1 or idx + 6 > length:
+            return False
+        if (
+            text[idx + 2] in hex_digits
+            and text[idx + 3] in hex_digits
+            and text[idx + 4] in hex_digits
+            and text[idx + 5] in hex_digits
+        ):
+            return True
+        pos = idx + 2
+
+
+def _decode_unicode_escapes_linear(text: str) -> str:
+    """以严格 `O(n)` 线性扫描解码 `\\+uXXXX` 序列并合并相邻 UTF-16 代理对，零正则回溯。"""
+    if "\\u" not in text:
+        return text
+    hex_digits = _HEX_DIGITS
+    length = len(text)
+    out: list[str] = []
+    pending_chars: list[str] = []
+    cursor = 0
+    search_pos = 0
+
+    while True:
+        idx = text.find("\\u", search_pos)
+        if idx == -1 or idx + 6 > length:
+            break
+        if not (
+            text[idx + 2] in hex_digits
+            and text[idx + 3] in hex_digits
+            and text[idx + 4] in hex_digits
+            and text[idx + 5] in hex_digits
+        ):
+            search_pos = idx + 2
+            continue
+        # 仅在命中合法 \uXXXX 后向前合并连续反斜杠，且严格停在 cursor 之后，
+        # 确保每个字符最多被回扫一次（严格 O(n)）
+        bs_start = idx
+        while bs_start > cursor and text[bs_start - 1] == "\\":
+            bs_start -= 1
+        if pending_chars and bs_start > cursor:
+            out.append("".join(pending_chars).encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
+            pending_chars.clear()
+        if bs_start > cursor:
+            out.append(text[cursor:bs_start])
+        pending_chars.append(chr(int(text[idx + 2 : idx + 6], 16)))
+        cursor = idx + 6
+        search_pos = cursor
+
+    if not pending_chars and not out:
+        return text
+    if pending_chars:
+        out.append("".join(pending_chars).encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
+    if cursor < length:
+        out.append(text[cursor:])
+    return "".join(out)
 
 
 def _scan_text_raw(
@@ -69,9 +127,11 @@ def _scan_text_value(
     if "\\u" not in text:
         return
     current = text
+    exhausted = True
     for _ in range(_MAX_UNICODE_UNESCAPE_PASSES):
-        decoded = _UNICODE_ESCAPE_RUN_RE.sub(_decode_unicode_escape_run, current)
+        decoded = _decode_unicode_escapes_linear(current)
         if decoded == current:
+            exhausted = False
             break
         _scan_text_raw(
             decoded,
@@ -81,8 +141,13 @@ def _scan_text_value(
             label=label,
         )
         if "\\u" not in decoded:
+            exhausted = False
             break
         current = decoded
+    if exhausted and _has_unicode_escape(current):
+        raise error_factory(
+            f"{label}嵌套 Unicode 转义轮次超过防泄密扫描上限 ({_MAX_UNICODE_UNESCAPE_PASSES})，已拒绝。"
+        )
 
 
 def _scan_json_obj_iterative(

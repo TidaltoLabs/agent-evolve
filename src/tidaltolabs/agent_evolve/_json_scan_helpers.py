@@ -7,9 +7,10 @@ import re
 import sys
 from typing import Any
 
+from ._json_fence_index import _FENCE_CLOSE_LINE_RE, _FenceCloseIndex, _find_fence_close_line
+
 _THINK_START_RE = re.compile(r"<(/?)think(?=\s|/?>)", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"(?P<ticks>`{3,})[ \t]*(?P<lang>[A-Za-z0-9_+-]*)[ \t]*")
-_FENCE_CLOSE_LINE_RE = re.compile(r"(?m)^[ \t]*(?P<ticks>`{3,})[ \t]*(?:\r?\n|$)")
 _SCAN_TRIGGER_RE = re.compile(r"[<`{]")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _MAX_JSON_DEPTH = 1000
@@ -219,18 +220,6 @@ def _match_fence_open(
     return None
 
 
-def _find_fence_close_line(text: str, start: int, fence_len: int) -> tuple[int, int] | None:
-    """从 `start` 起线性查找至少 `fence_len` 个反引号构成的独占闭合围栏行。"""
-    scan = start
-    while True:
-        close_match = _FENCE_CLOSE_LINE_RE.search(text, scan)
-        if close_match is None:
-            return None
-        if len(close_match.group("ticks")) >= fence_len:
-            return (close_match.start(), close_match.end())
-        scan = close_match.end()
-
-
 def _scan_json_string(text: str, pos: int, end: int) -> tuple[int, bool]:
     """线性扫描 JSON 双引号字符串并校验 RFC 8259 转义与控制字符规则。"""
     pos += 1
@@ -310,7 +299,12 @@ def _scan_json_number(text: str, pos: int, end: int, max_int_digits: int) -> tup
     return (pos, valid)
 
 
-def _build_valid_json_objects(text: str, start: int = 0) -> dict[int, int]:
+def _build_valid_json_objects(
+    text: str,
+    start: int = 0,
+    *,
+    fence_cache: list[_FenceCloseIndex | None] | None = None,
+) -> dict[int, int]:
     """单遍严格 `O(n)` 状态机构建语法合法且深度受限的 JSON 对象 `{start: end}` 映射。
 
     - 在任何局部语法错、非法转义、控制字符、超大纯整数或错配括号处立即标记所属栈帧为无效，
@@ -330,6 +324,7 @@ def _build_valid_json_objects(text: str, start: int = 0) -> dict[int, int]:
     in_fence_len = 0
     in_fence_is_json = False
     line_end_cache = [-1, -1]
+    fc: list[_FenceCloseIndex | None] = fence_cache if fence_cache is not None else [None]
     max_int_digits = sys.get_int_max_str_digits()
     max_depth = _MAX_JSON_DEPTH
     pos = start
@@ -523,7 +518,12 @@ def _build_valid_json_objects(text: str, start: int = 0) -> dict[int, int]:
                 fence_len, lang, body_start, is_multiline = fence
                 if lang and lang != "json":
                     if is_multiline:
-                        close_match = _find_fence_close_line(text, body_start, fence_len)
+                        close_match = _find_fence_close_line(
+                            text,
+                            body_start,
+                            fence_len,
+                            fence_cache=fc,
+                        )
                         if close_match is None:
                             break
                         pos = close_match[1]
@@ -608,6 +608,7 @@ def _scan_json_dict(
     """线性扫描感知 `<think>`、代码围栏与 JSON 语法；返回 `(首个合法 dict, 是否遇未闭合 <think>, 恢复偏移)`。"""
     end = len(text) if limit is None else limit
     cache = brace_cache if brace_cache is not None else []
+    fence_cache: list[_FenceCloseIndex | None] = [None]
     min_unclosed_fence_len: int | None = None
     line_end_cache = [-1, -1]
     pos = start
@@ -652,7 +653,12 @@ def _scan_json_dict(
                 if min_unclosed_fence_len is not None and fence_len >= min_unclosed_fence_len:
                     close_line: tuple[int, int] | None = None
                 elif is_multiline:
-                    close_line = _find_fence_close_line(text, body_start, fence_len)
+                    close_line = _find_fence_close_line(
+                        text,
+                        body_start,
+                        fence_len,
+                        fence_cache=fence_cache,
+                    )
                     if close_line is None:
                         min_unclosed_fence_len = (
                             fence_len
@@ -709,7 +715,7 @@ def _scan_json_dict(
 
         if ch == "{":
             if not cache:
-                cache.append(_build_valid_json_objects(text, hit))
+                cache.append(_build_valid_json_objects(text, hit, fence_cache=fence_cache))
             obj_end = cache[0].get(hit)
             if obj_end is not None:
                 try:

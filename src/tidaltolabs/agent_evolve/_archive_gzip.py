@@ -48,23 +48,13 @@ class StrictSingleGzipStream(io.RawIOBase):
             remaining_cap = self._max_bytes - self._total_out
             if self._decomp.unconsumed_tail:
                 src = self._decomp.unconsumed_tail
-                fresh_read = False
             else:
                 src = self._inner.read(32768)
-                fresh_read = True
             if not src:
                 if not self._decomp.eof:
                     raise self._error_factory("gzip 归档流截断或缺少合法 trailer。")
                 self._finalize_eof()
                 return
-            if remaining_cap <= 0 and fresh_read:
-                # 恰好达到 max_bytes 后可能仍需多轮读取被 chunk 拆分的 8B gzip trailer；
-                # 限制零产出尾随输入上限，避免恶意无限空块 DoS
-                self._zero_out_trailer_bytes += len(src)
-                if self._zero_out_trailer_bytes > _MAX_ZERO_OUTPUT_TRAILER_BYTES:
-                    raise self._error_factory(
-                        f"归档解压流总字节数达到上限 ({self._max_bytes}) 后仍未结束，疑似异常膨胀或损坏。"
-                    )
             out = self._decomp.decompress(src, max_length=max(remaining_cap, 0) + 1)
             prev_out = self._total_out
             self._total_out += len(out)
@@ -77,6 +67,26 @@ class StrictSingleGzipStream(io.RawIOBase):
                 if stripped:
                     self._last_nonzero_end = prev_out + len(stripped)
                 self._buf.extend(out)
+            consumed_len = max(
+                len(src) - len(self._decomp.unconsumed_tail) - len(self._decomp.unused_data),
+                0,
+            )
+            if remaining_cap <= 0:
+                # 恰好达到 max_bytes 后可能仍需消费 unconsumed_tail 或多轮读取被 chunk 拆分的 8B gzip trailer；
+                # 按实际已消费字节（含首达上限时的 unconsumed_tail）在 eof 前累计，防止 BytesIO 漏计与无限空块 DoS
+                if consumed_len == 0 and not out and not self._decomp.eof:
+                    raise self._error_factory(
+                        f"归档解压流总字节数达到上限 ({self._max_bytes}) 后无法继续推进，疑似损坏。"
+                    )
+                self._zero_out_trailer_bytes += consumed_len
+            elif self._total_out == self._max_bytes and not self._decomp.eof:
+                # zlib 可能在首次达到 max_bytes 的同一读块内直接吞入零输出块（不留在 unconsumed_tail），
+                # 故补记该块扣除实际产出后的净余消费字节，确保 BytesIO 与逐字节流上限一致
+                self._zero_out_trailer_bytes += max(consumed_len - len(out), 0)
+            if self._zero_out_trailer_bytes > _MAX_ZERO_OUTPUT_TRAILER_BYTES:
+                raise self._error_factory(
+                    f"归档解压流总字节数达到上限 ({self._max_bytes}) 后仍未结束，疑似异常膨胀或损坏。"
+                )
             if self._decomp.eof:
                 self._finalize_eof()
                 return
