@@ -112,13 +112,14 @@ async def test_evaluator_hard_rules_neutral_prompt_and_ungraded_policy() -> None
     assert summary.pass_rate == pytest.approx(0.25)
     assert usage.total_tokens == 40
 
-    # C89：Judge 异常时默认 ungraded（passed=None != 0）
+    # C89 / R13-P1-2：Judge 异常时默认 ungraded（passed=None != 0，保留 sample_size=len(cases) 触发 reject_ungraded）
     mode["behavior"] = "error"
     sum_u, out_u, _, _ = await evaluator.evaluate_set(HarnessBundle(), "diag", (cases[3],))
     assert out_u[0].passed is None
     assert out_u[0].ungraded is True
+    assert sum_u.pass_rate is None
     assert sum_u.passed_count is None
-    assert sum_u.sample_size == 0
+    assert sum_u.sample_size == 1
     assert sum_u.failure_breakdown == {"judge_ungraded": 1}
 
     # on_judge_error="fail" 时按失败计数

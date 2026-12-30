@@ -158,7 +158,7 @@ class StateStoreTracePoolStore:
         if not payload:
             return []
         try:
-            text = payload.decode("utf-8")
+            text = payload.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise EvolveStateDecodeError(
                 f"trace_pool 载荷 UTF-8 解码失败: {exc}",
@@ -202,13 +202,9 @@ class StateStoreTracePoolStore:
                     namespace=namespace,
                     content_type=content_type,
                 )
-            if (
-                "case_id" not in item
-                and "caseId" not in item
-                and _looks_like_http_error_envelope(item, expected_keys=("case_id", "caseId"))
-            ):
+            if _looks_like_http_error_envelope(item, expected_keys=("case_id", "caseId")):
                 raise EvolveStateDecodeError(
-                    f"trace_pool 第 {line_no} 行疑似 HTTP 错误信封（缺 case_id）；"
+                    f"trace_pool 第 {line_no} 行疑似 HTTP 错误信封（缺有效 case_id）；"
                     "请检查服务端 HTTP 状态码与 Content-Type。",
                     runtime_key=runtime_key,
                     namespace=namespace,
@@ -287,17 +283,71 @@ class StateStoreExperienceLibrary:
         return _sanitize_verdict_markers(text, self.verdict_markers)
 
     @staticmethod
-    def _decode_records(payload: bytes | None) -> list[dict[str, Any]]:
+    def _decode_records(
+        payload: bytes | None,
+        *,
+        runtime_key: str | None = None,
+        namespace: str | None = None,
+        content_type: str | None = None,
+    ) -> list[dict[str, Any]]:
         if not payload:
             return []
+        try:
+            text = payload.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise EvolveStateDecodeError(
+                f"experience_library 载荷 UTF-8 解码失败: {exc}",
+                runtime_key=runtime_key,
+                namespace=namespace,
+                content_type=content_type,
+            ) from exc
+        stripped = text.strip()
+        if not stripped:
+            return []
+        expected_keys = ("kind", "entry_id", "checkpoint_id")
+        if stripped.startswith("{"):
+            try:
+                whole = json.loads(stripped)
+            except ValueError:
+                whole = None
+            if _looks_like_http_error_envelope(whole, expected_keys=expected_keys):
+                raise EvolveStateDecodeError(
+                    "experience_library 载荷疑似 HTTP 错误信封而非 JSONL 记录；"
+                    "请检查服务端 HTTP 状态码与 Content-Type。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
         out: list[dict[str, Any]] = []
-        for raw_line in payload.decode("utf-8").splitlines():
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
-            item = json.loads(line)
-            if isinstance(item, dict):
-                out.append(item)
+            try:
+                item = json.loads(line)
+            except ValueError as exc:
+                raise EvolveStateDecodeError(
+                    f"experience_library 第 {line_no} 行 JSON 解析失败: {exc}",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                ) from exc
+            if not isinstance(item, dict):
+                raise EvolveStateDecodeError(
+                    f"experience_library 第 {line_no} 行必须为 JSON 对象，实际为 {type(item).__name__}。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
+            if _looks_like_http_error_envelope(item, expected_keys=expected_keys):
+                raise EvolveStateDecodeError(
+                    f"experience_library 第 {line_no} 行疑似 HTTP 错误信封；"
+                    "请检查服务端 HTTP 状态码与 Content-Type。",
+                    runtime_key=runtime_key,
+                    namespace=namespace,
+                    content_type=content_type,
+                )
+            out.append(item)
         return out
 
     @staticmethod
@@ -326,7 +376,11 @@ class StateStoreExperienceLibrary:
     async def _append_record(self, record: dict[str, Any]) -> None:
         def _merge(existing: bytes | None) -> bytes:
             seen: dict[str, dict[str, Any]] = {}
-            for item in self._decode_records(existing):
+            for item in self._decode_records(
+                existing,
+                runtime_key=self.runtime_key,
+                namespace=self.namespace,
+            ):
                 seen[self._record_dedup_key(item)] = item
             seen[self._record_dedup_key(record)] = record
             lines = [json.dumps(val, ensure_ascii=False, sort_keys=True) for val in seen.values()]
@@ -396,7 +450,13 @@ class StateStoreExperienceLibrary:
     async def list_entries(self, domain: str | None = None) -> list[dict[str, Any]]:
         obj = await self._store.get_state(self.runtime_key, self.namespace, tenant_scope=self.tenant_scope)
         records = [
-            r for r in self._decode_records(obj.payload if obj is not None else None)
+            r
+            for r in self._decode_records(
+                obj.payload if obj is not None else None,
+                runtime_key=self.runtime_key,
+                namespace=self.namespace,
+                content_type=obj.content_type if obj is not None else None,
+            )
             if r.get("kind") == "experience"
         ]
         if domain is not None:
@@ -405,7 +465,12 @@ class StateStoreExperienceLibrary:
 
     async def render_index_markdown(self, *, max_items_per_domain: int = 8) -> str:
         obj = await self._store.get_state(self.runtime_key, self.namespace, tenant_scope=self.tenant_scope)
-        records = self._decode_records(obj.payload if obj is not None else None)
+        records = self._decode_records(
+            obj.payload if obj is not None else None,
+            runtime_key=self.runtime_key,
+            namespace=self.namespace,
+            content_type=obj.content_type if obj is not None else None,
+        )
         lines = [
             f"# ExperienceLibrary 索引（`{self._clean(self.runtime_key)}`）",
             "",

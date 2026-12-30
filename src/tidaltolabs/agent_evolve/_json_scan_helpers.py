@@ -602,7 +602,8 @@ def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
 
 def _try_parse_fence_dict(text: str, body_start: int, close_idx: int) -> dict[str, Any] | None:
     body = text[body_start:close_idx].strip()
-    return _parse_json_dict_strict(body, "代码块内 JSON 解析结果") if body else None
+    # 与整段解析对齐：仅深度 <= 1000 遇 RecursionError 时回落线性扫描器，超 1000 仍立即抛 ValueError
+    return _parse_json_dict_strict(body, "代码块内 JSON 解析结果", reraise_recursion=False) if body else None
 
 
 def _scan_json_dict(

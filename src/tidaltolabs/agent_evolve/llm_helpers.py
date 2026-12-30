@@ -8,6 +8,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import unquote
 
 import httpx
 from tidaltolabs.agent_llm import ChatOptions, EvolveBudgetGuard, TokenUsage, coerce_llm_message
@@ -74,6 +75,34 @@ def _extract_delta_text(raw: Any) -> str:
     return ""
 
 
+_MAX_URL_UNQUOTE_ROUNDS = 8
+_ENCODED_TRAVERSAL_TOKENS: tuple[str, ...] = ("%2e", "%2f", "%5c", "%25")
+
+
+def _assert_safe_url_path_text(raw_path: str, label: str) -> None:
+    """循环解码 URL 路径直至收敛，严防单/多重编码的 `..`、`//`、`\\` 与控制字符绕过。"""
+    cur = raw_path
+    converged = False
+    for _ in range(_MAX_URL_UNQUOTE_ROUNDS):
+        nxt = unquote(cur)
+        if nxt == cur:
+            converged = True
+            break
+        cur = nxt
+    if not converged:
+        raise ValueError(f"{label} URL 编码层数超过上限（{_MAX_URL_UNQUOTE_ROUNDS}），拒绝请求: {raw_path!r}")
+    lowered = cur.lower()
+    if any(tok in lowered for tok in _ENCODED_TRAVERSAL_TOKENS):
+        raise ValueError(f"{label} 包含残余危险编码片段: {raw_path!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cur):
+        raise ValueError(f"{label} 解码后包含控制字符: {raw_path!r}")
+    if "\\" in cur or "?" in cur or "#" in cur:
+        raise ValueError(f"{label} 解码后包含非法字符（'\\\\'、'?' 或 '#'）: {raw_path!r}")
+    check_path = cur if cur.startswith("/") else f"/{cur}"
+    if "//" in check_path or any(seg == ".." for seg in check_path.split("/")):
+        raise ValueError(f"{label} 包含非法路径片段（'//' 或 '..'）: {raw_path!r}")
+
+
 def normalize_openai_compat_url(
     base_url: str,
     endpoint_path: str = "/v1/chat/completions",
@@ -83,34 +112,31 @@ def normalize_openai_compat_url(
     """归一化 OpenAI 兼容 `base_url` 与 `endpoint_path`，返回 `(origin, effective_path)`。
 
     - 先执行 `validate_internal_base_url` 与 `validate_endpoint_path`；
-    - 在 `httpx.URL` 规范化前拒绝原始 `base_url` 与 `endpoint_path` 中的 `..` 路径段与重复 `//`；
-    - 保留反向代理子路径，并对 `/v1` + `/v1/...` 执行安全去重与幂等归一化；
+    - 在 `httpx.URL` 规范化前循环解码原始 `base_url` 路径与 `endpoint_path`，拒绝编码穿越与 `//`/`\\`；
+    - 保留反向代理子路径，并对 `/v1` + `/v1/...` 与完整 `endpoint_path` 执行幂等归一化；
     - 对最终 `effective_path` 二次校验并严禁 `..` 路径段与重复 `//`。
     """
     parsed = validate_internal_base_url(base_url, allow_insecure_http=allow_insecure_http)
     ep = validate_endpoint_path(endpoint_path)
-    # httpx.URL 会自动折叠 /../，必须在原始 URL 路径串上拦截路径穿越与重复斜杠
     raw_after_scheme = base_url.strip().split("://", 1)[1] if "://" in base_url else ""
     raw_base_path = raw_after_scheme.split("/", 1)[1] if "/" in raw_after_scheme else ""
     if raw_base_path:
-        raw_path_with_slash = f"/{raw_base_path}"
-        if "//" in raw_path_with_slash or any(seg == ".." for seg in raw_path_with_slash.split("/")):
-            raise ValueError(f"base_url 路径包含非法片段（'//' 或 '..'）: {base_url!r}")
-    if "//" in ep or any(seg == ".." for seg in ep.split("/")):
-        raise ValueError(f"endpoint_path 包含非法片段（'//' 或 '..'）: {ep!r}")
+        _assert_safe_url_path_text(f"/{raw_base_path}", "base_url 路径")
+    _assert_safe_url_path_text(ep, "endpoint_path")
     origin = str(parsed.copy_with(path="", query=None, fragment=None))
     base_path = parsed.path.rstrip("/")
     if not base_path:
         effective_path = ep
-    elif base_path == ep:
-        effective_path = ep
+    elif base_path == ep or base_path.endswith(ep):
+        effective_path = base_path
+    elif base_path.endswith("/v1") and ep == "/v1":
+        effective_path = base_path
     elif base_path.endswith("/v1") and ep.startswith("/v1/"):
         effective_path = f"{base_path}{ep[3:]}"
     else:
         effective_path = f"{base_path}{ep}"
     effective_path = validate_endpoint_path(effective_path)
-    if "//" in effective_path or any(seg == ".." for seg in effective_path.split("/")):
-        raise ValueError(f"归一化 endpoint_path 包含非法片段（'//' 或 '..'）: {effective_path!r}")
+    _assert_safe_url_path_text(effective_path, "归一化 endpoint_path")
     return origin, effective_path
 
 

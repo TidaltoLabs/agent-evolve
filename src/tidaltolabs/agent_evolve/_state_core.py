@@ -154,6 +154,16 @@ class EvolveStateDecodeError(EvolveStateError):
 
 
 _ERROR_ENV_MSG_KEYS: frozenset[str] = frozenset({"message", "msg", "error", "detail"})
+_ERROR_ENV_STATUS_MSG_KEYS: frozenset[str] = frozenset({"message", "msg", "error", "detail", "title"})
+
+
+def _has_present_key(obj: Mapping[str, Any], key: str) -> bool:
+    if key not in obj:
+        return False
+    val = obj[key]
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return False
+    return True
 
 
 def _looks_like_http_error_envelope(
@@ -162,13 +172,23 @@ def _looks_like_http_error_envelope(
     expected_keys: Sequence[str] = (),
 ) -> bool:
     """判定 JSON 对象是否疑似被误降级为 HTTP 200 的 API 错误信封（防误杀含扩展键的合法对象）。"""
-    if not isinstance(obj, Mapping) or "code" not in obj:
+    if not isinstance(obj, Mapping):
         return False
-    if not any(k in obj for k in _ERROR_ENV_MSG_KEYS):
+    if expected_keys and any(_has_present_key(obj, k) for k in expected_keys):
         return False
-    if expected_keys and any(k in obj for k in expected_keys):
-        return False
-    return True
+    if "code" in obj and any(k in obj for k in _ERROR_ENV_MSG_KEYS):
+        return True
+    raw_status = obj["status"] if "status" in obj else obj.get("statusCode")
+    if (
+        isinstance(raw_status, int)
+        and not isinstance(raw_status, bool)
+        and 400 <= raw_status <= 599
+        and any(k in obj for k in _ERROR_ENV_STATUS_MSG_KEYS)
+    ):
+        return True
+    if "detail" in obj and isinstance(obj["detail"], str) and obj["detail"].strip():
+        return True
+    return False
 
 
 def _has_control_char(value: str) -> bool:

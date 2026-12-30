@@ -74,10 +74,52 @@ async def test_f2_empty_and_ungraded_return_none_pass_rate() -> None:
     case = TraceCase(case_id="c1", runtime_key="rt_f2", user_message="hello")
     ungraded_sum, ungraded_out, _, _ = await evaluator.evaluate_set(HarnessBundle(), "diag", (case,))
     assert ungraded_out[0].passed is None
-    assert ungraded_sum.sample_size == 0
+    assert ungraded_sum.sample_size == 1
     assert ungraded_sum.passed_count is None
     assert ungraded_sum.pass_rate is None
     assert ungraded_sum.failure_breakdown == {"judge_ungraded": 1}
+
+
+async def test_r13_p1_2_partial_ungraded_fails_closed_reject_ungraded() -> None:
+    """部分样本 ungraded 时严禁从分母剔除，必须返回 pass_rate=None 并触发 ThreeSetGate reject_ungraded。"""
+    from tidaltolabs.agent_eval import ThreeSetGate, ThreeSetGateConfig
+
+    class _PartialJudge:
+        async def complete(self, *args: Any, **kwargs: Any) -> OpenAiCompatResponse:
+            _ = (args, kwargs)
+            return OpenAiCompatResponse(
+                content=json.dumps({"results": [{"case_id": "c1", "passed": True, "reason": "ok"}]}),
+                usage=TokenUsage(),
+            )
+
+    router = EvolveLlmRouter(clients={"judge": _PartialJudge()})
+    evaluator = OfflineThreeSetEvaluator(
+        llm_router=router,
+        reply_generator=lambda b, c: ("valid reply", "stop"),
+        on_judge_error="ungraded",
+    )
+    cases = tuple(TraceCase(case_id=f"c{i}", runtime_key="rt_pu", user_message="q") for i in range(1, 6))
+    summary, outcomes, _, _ = await evaluator.evaluate_set(HarnessBundle(), "diag", cases)
+    assert sum(1 for o in outcomes if o.passed is None) == 4
+    assert summary.pass_rate is None
+    assert summary.passed_count is None
+    assert summary.sample_size == 5
+    assert summary.failure_breakdown == {"judge_ungraded": 4}
+
+    gate = ThreeSetGate(ThreeSetGateConfig(min_diag_samples=1, min_regression_samples=1, min_holdout_samples=1))
+    base_diag = EvalSetSummary(name="diag", pass_rate=0.6, sample_size=5, passed_count=3)
+    same = EvalSetSummary(name="regression", pass_rate=0.8, sample_size=5, passed_count=4)
+    hold = EvalSetSummary(name="holdout", pass_rate=0.8, sample_size=5, passed_count=4)
+    verdict = gate.evaluate(
+        baseline_diag=base_diag,
+        candidate_diag=summary,
+        baseline_regression=same,
+        candidate_regression=same,
+        baseline_holdout=hold,
+        candidate_holdout=hold,
+    )
+    assert verdict.passed is False
+    assert verdict.status == "reject_ungraded"
 
 
 def test_f2_pick_best_and_representative_verdict_none_safe() -> None:
@@ -223,11 +265,23 @@ def test_f3_normalize_openai_compat_url_cases() -> None:
         "https://[::1]:8443",
         "/proxy/v1/chat/completions",
     )
+    assert normalize_openai_compat_url("https://llm.internal/proxy/v1/chat/completions") == (
+        "https://llm.internal",
+        "/proxy/v1/chat/completions",
+    )
+    assert normalize_openai_compat_url("https://llm.internal/v1", "/v1") == (
+        "https://llm.internal",
+        "/v1",
+    )
     for bad_base, bad_ep in (
         ("https://llm.internal/v1/../admin", "/v1/chat/completions"),
         ("https://llm.internal/a//b", "/v1/chat/completions"),
         ("https://llm.internal/v1", "/v1/../secret"),
         ("https://llm.internal", "/v1//chat/completions"),
+        ("https://llm.internal/v1", "/v1/%2e%2e/admin"),
+        ("https://llm.internal/v1", "/v1/%2f/admin"),
+        ("https://llm.internal/v1", "/v1/%5c..%5cadmin"),
+        ("https://llm.internal/v1/%252e%252e/admin", "/v1/chat/completions"),
     ):
         with pytest.raises(ValueError):
             normalize_openai_compat_url(bad_base, bad_ep)
@@ -343,6 +397,20 @@ async def test_f3_slot_defaults_overrides_and_env_loading() -> None:
     assert captured[2] == {"temperature": 0.2, "max_tokens": 512, "extra_body": {"top_p": 0.85}}
     assert captured[3] == {"temperature": 0.7, "max_tokens": 512, "extra_body": {"top_p": 0.5}}
 
+    # R13-P2-4：直接入参严格范围校验 & extra_body["top_p"]=None 不下发 null
+    with pytest.raises(ValueError):
+        await router.complete("probe", [{"role": "user", "content": "x"}], top_p=9.9)
+    with pytest.raises(ValueError):
+        await router.complete("probe", [{"role": "user", "content": "x"}], temperature=-0.1)
+    with pytest.raises(ValueError):
+        await router.complete("probe", [{"role": "user", "content": "x"}], max_tokens=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        await router.complete("probe", [{"role": "user", "content": "x"}], extra_body={"top_p": 1.5})
+
+    bare_router = EvolveLlmRouter(clients={"probe": _RecordingClient()})
+    await bare_router.complete("probe", [{"role": "user", "content": "null-tp"}], extra_body={"top_p": None})
+    assert captured[-1]["extra_body"] is None
+
 
 # ---------------------------------------------------------------------------
 # F4：EvolveStateDecodeError 与游标批写优化
@@ -365,12 +433,27 @@ async def test_f4_rest_state_store_decode_error_and_no_false_positive() -> None:
             ("application/problem+json", b'{"title":"Not Found","status":404}'),
             ("application/json", b'{"code":404,"message":"not found"}'),
             ("application/json", b'{"code":"ERR","error":"missing"}'),
+            ("application/json", b'\xef\xbb\xbf{"code":404,"message":"bom not found"}'),
+            ("application/json", b'{"statusCode":404,"message":"missing"}'),
+            ("application/json", b'{"status":500,"error":"boom"}'),
+            ("application/json", b'{"detail":"not found"}'),
+            ("application/x-ndjson", b'{"code":404,"message":"ndjson envelope"}'),
+            ("text/plain", b'{"code":404,"message":"plain envelope"}'),
         ):
             resp_holder["resp"] = httpx.Response(200, headers={"Content-Type": ctype}, content=body)
             with pytest.raises(EvolveStateDecodeError) as exc_info:
                 await store.get_state("rt", "trace_pool")
             assert exc_info.value.code == "STATE_PAYLOAD_DECODE_ERROR"
             assert exc_info.value.status_code == 502
+
+        # experience_library 单行错误信封同样拦截
+        resp_holder["resp"] = httpx.Response(
+            200,
+            headers={"Content-Type": "application/x-ndjson"},
+            content=b'{"status":404,"message":"library missing"}',
+        )
+        with pytest.raises(EvolveStateDecodeError):
+            await store.get_state("rt", "experience_library")
 
         # JSON 命名空间错误信封同样拦截
         resp_holder["resp"] = httpx.Response(
@@ -395,12 +478,15 @@ async def test_f4_rest_state_store_decode_error_and_no_false_positive() -> None:
 
 
 async def test_f4_trace_pool_bridge_decode_errors() -> None:
-    """StateStoreTracePoolStore._decode_jsonl 对错误信封/非对象/坏 JSON 抛 EvolveStateDecodeError。"""
+    """StateStoreTracePoolStore 与 StateStoreExperienceLibrary 对 BOM/错误信封/坏 JSON 抛 EvolveStateDecodeError。"""
     store = InMemoryEvolveStateStore()
     pool = StateStoreTracePoolStore(store, "rt_f4")
+    lib = StateStoreExperienceLibrary(store, "rt_f4")
 
     for bad_payload in (
         b'{"code":404,"message":"not found"}',
+        b'\xef\xbb\xbf{"code":404,"message":"bom not found"}',
+        b'{"case_id":"","code":404,"message":"empty case_id"}',
         b'{\n  "code": 404,\n  "message": "pretty not found"\n}',
         b"not-json",
         b"[1, 2, 3]",
@@ -408,6 +494,19 @@ async def test_f4_trace_pool_bridge_decode_errors() -> None:
         await store.put_state("rt_f4", "trace_pool", bad_payload)
         with pytest.raises(EvolveStateDecodeError):
             await pool.load()
+
+    for bad_lib in (
+        b'\xef\xbb\xbf{"code":404,"message":"bom lib"}',
+        b'{"statusCode":404,"message":"missing lib"}',
+        b'{"detail":"missing"}',
+        b"not-json",
+        b"[1, 2]",
+    ):
+        await store.put_state("rt_f4", "experience_library", bad_lib)
+        with pytest.raises(EvolveStateDecodeError):
+            await lib.list_entries()
+        with pytest.raises(EvolveStateDecodeError):
+            await lib.render_index_markdown()
 
 
 async def test_f4_cursor_commit_every_pages_and_exception_flush() -> None:
@@ -470,6 +569,45 @@ async def test_f4_cursor_commit_every_pages_and_exception_flush() -> None:
             await src.fetch_all()
         assert committed == ["c3", "c4"]
 
+        # R13-P2-3a：save_cursor 自身抛错时，finally 不得重复提交同一游标
+        fail_on_page["n"] = None
+        call_idx["n"] = 0
+        save_attempts: list[str | None] = []
+
+        class _FailingCursor:
+            def load_cursor(self, runtime_key: str, *, tenant_scope: str = "global") -> str | None:
+                _ = (runtime_key, tenant_scope)
+                return None
+
+            def save_cursor(self, runtime_key: str, cursor: str | None, *, tenant_scope: str = "global") -> None:
+                _ = (runtime_key, tenant_scope)
+                save_attempts.append(cursor)
+                raise RuntimeError("cursor store down")
+
+        src_fail_save = RestTraceSource(cfg, cursor_store=_FailingCursor(), client=hc)
+        with pytest.raises(RuntimeError, match="cursor store down"):
+            await src_fail_save.fetch_all()
+        assert save_attempts == ["c3"]
+
+        # R13-P2-3b：初始游标预置 seen_cursors，遇同游标立即止环
+        loop_calls = {"n": 0}
+
+        async def _dup_handler(req: httpx.Request) -> httpx.Response:
+            _ = req
+            loop_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={"items": [], "next_cursor": "dup", "has_more": True},
+            )
+
+        async with httpx.AsyncClient(
+            base_url="https://cp.internal",
+            transport=httpx.MockTransport(_dup_handler),
+        ) as dup_hc:
+            dup_src = RestTraceSource(cfg, client=dup_hc)
+            await dup_src.fetch_all(cursor="dup", persist_cursor=False)
+        assert loop_calls["n"] == 1
+
 
 # ---------------------------------------------------------------------------
 # CI 稳定性：低栈深下的 RecursionError 交由线性扫描器
@@ -500,3 +638,9 @@ def test_ci_whole_json_recursion_error_falls_back_to_linear_scanner(monkeypatch:
 
     monkeypatch.setattr(scan_mod.json, "loads", _mock_loads)
     assert extract_json_object(payload) == {"ok": 1}
+
+    # R13-P2-6：围栏内 JSON 深度 <= 1000 触发 RecursionError 同样回落线性扫描器
+    fenced_payload = "```json\n" + payload + "\n```"
+    assert extract_json_object(fenced_payload) == {"ok": 1}
+    with pytest.raises(ValueError, match="嵌套层级过深"):
+        extract_json_object("```json\n" + ('{"a": ' * 1200) + "1" + ("}" * 1200) + "\n```")

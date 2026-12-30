@@ -426,11 +426,13 @@ class OfflineThreeSetEvaluator:
                     }
                 )
 
-        if graded_count == 0:
+        # C89 / R13-P1-2：on_judge_error="ungraded" 下只要存在未评分样本即 Fail-Closed 返回 pass_rate=None，
+        # 保留 sample_size=len(cases) 供门禁触发 reject_ungraded，严禁剔除分母虚高通过率
+        if ungraded_count > 0 or graded_count == 0:
             summary = EvalSetSummary(
                 name=self._clean(set_name),
                 pass_rate=None,
-                sample_size=0,
+                sample_size=len(cases),
                 passed_count=None,
                 failure_breakdown=failure_breakdown or None,
                 sample_notes=tuple(sample_notes),

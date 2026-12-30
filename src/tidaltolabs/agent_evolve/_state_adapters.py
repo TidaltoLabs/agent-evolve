@@ -238,9 +238,13 @@ class RestEvolveStateStore:
                     "entries",
                 ),
             }
-            if ns in jsonl_expected and ctype == "application/json":
+            if ns in jsonl_expected and (
+                ctype in ("application/json", "application/x-ndjson", "application/ndjson", "text/plain")
+                or ctype.endswith("json")
+            ):
                 try:
-                    parsed_body = json.loads(body.decode("utf-8"))
+                    decoded_text = body.decode("utf-8-sig").strip()
+                    parsed_body = json.loads(decoded_text) if decoded_text.startswith("{") else None
                 except (UnicodeDecodeError, ValueError):
                     parsed_body = None
                 if _looks_like_http_error_envelope(parsed_body, expected_keys=jsonl_expected[ns]):
@@ -253,7 +257,7 @@ class RestEvolveStateStore:
                     )
             elif ns in json_expected and ctype.endswith("json"):
                 try:
-                    parsed_body = json.loads(body.decode("utf-8"))
+                    parsed_body = json.loads(body.decode("utf-8-sig"))
                 except (UnicodeDecodeError, ValueError):
                     parsed_body = None
                 if _looks_like_http_error_envelope(parsed_body, expected_keys=json_expected[ns]):

@@ -665,12 +665,13 @@ class RestTraceSource:
             )
 
         collected: list[TraceCase] = []
-        seen_cursors: set[str] = set()
+        seen_cursors: set[str] = {current_cursor} if current_cursor else set()
         pages_fetched = 0
         last_success_cursor: str | None = None
         last_committed_cursor: str | None = None
         commit_every = self.config.cursor_commit_every_pages
         failed = False
+        save_failed = False
         try:
             for _ in range(self.config.max_pages):
                 remaining = None if max_cases is None else max(0, max_cases - len(collected))
@@ -693,13 +694,17 @@ class RestTraceSource:
                     and last_success_cursor != last_committed_cursor
                     and pages_fetched % commit_every == 0
                 ):
-                    await maybe_await(
-                        self._cursor_store.save_cursor(
-                            self.config.runtime_key,
-                            last_success_cursor,
-                            tenant_scope=self.config.tenant_scope,
+                    try:
+                        await maybe_await(
+                            self._cursor_store.save_cursor(
+                                self.config.runtime_key,
+                                last_success_cursor,
+                                tenant_scope=self.config.tenant_scope,
+                            )
                         )
-                    )
+                    except BaseException:
+                        save_failed = True
+                        raise
                     last_committed_cursor = last_success_cursor
                 if not page.has_more or not current_cursor:
                     break
@@ -710,6 +715,7 @@ class RestTraceSource:
             if (
                 persist_cursor
                 and self._cursor_store is not None
+                and not save_failed
                 and last_success_cursor is not None
                 and last_success_cursor != last_committed_cursor
             ):

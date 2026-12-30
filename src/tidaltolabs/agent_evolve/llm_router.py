@@ -385,6 +385,9 @@ class EvolveLlmRouter:
         charge_id: str | None = None,
     ) -> EvolveLlmResult:
         """按角色路由执行调用（含 400 参数剥离、429/5xx 退避、504 单次降档与原子计账）。"""
+        _validate_optional_max_tokens(max_tokens, "EvolveLlmRouter.complete.max_tokens")
+        _validate_optional_temperature(temperature, "EvolveLlmRouter.complete.temperature")
+        _validate_optional_top_p(top_p, "EvolveLlmRouter.complete.top_p")
         client, cfg = self._resolve_client(role)
         max_retries = cfg.max_retries if cfg is not None else 2
         backoff_base = cfg.backoff_base_sec if cfg is not None else 0.25
@@ -399,6 +402,11 @@ class EvolveLlmRouter:
         eff_temperature = temperature if temperature is not None else (cfg.temperature if cfg is not None else None)
         eff_top_p = top_p if top_p is not None else (cfg.top_p if cfg is not None else None)
         cur_extra = dict(extra_body) if extra_body is not None else {}
+        if "top_p" in cur_extra:
+            if cur_extra["top_p"] is None:
+                cur_extra.pop("top_p", None)
+            else:
+                _validate_optional_top_p(cur_extra["top_p"], "EvolveLlmRouter.complete.extra_body['top_p']")
         if eff_top_p is not None and "top_p" not in cur_extra:
             cur_extra["top_p"] = eff_top_p
         include_stream_options = True
