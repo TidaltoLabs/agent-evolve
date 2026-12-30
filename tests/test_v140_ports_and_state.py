@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -98,6 +99,16 @@ def _make_eval(diag: float, reg: float, hold: float) -> ThreeSetEvaluation:
     )
 
 
+def _timing_budget_ms(base_ms: float) -> float:
+    """启用覆盖率跟踪或监控时按实测插桩倍率放宽绝对耗时阈值，保留线性比率校验。"""
+    if sys.gettrace() is not None:
+        return base_ms * 40.0
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None:
+        return base_ms * 40.0
+    return base_ms
+
+
 def test_p2_r4_1_multi_bad_blocks_linear_and_recursion_guard() -> None:
     """验证多独立坏块呈线性复杂度、超大整数不退化且超深嵌套转为受控 ValueError。"""
 
@@ -112,7 +123,7 @@ def test_p2_r4_1_multi_bad_blocks_linear_and_recursion_guard() -> None:
     _measure_ms(1000)
     t_5k = min(_measure_ms(5000) for _ in range(2))
     t_10k = min(_measure_ms(10000) for _ in range(2))
-    assert t_10k < 120.0, f"10k 多独立坏块耗时过高: {t_10k:.2f}ms"
+    assert t_10k < _timing_budget_ms(120.0), f"10k 多独立坏块耗时过高: {t_10k:.2f}ms"
     assert t_10k <= max(t_5k * 2.6, 15.0), f"疑似超线性退化: 5k={t_5k:.2f}ms, 10k={t_10k:.2f}ms"
 
     # 大量坏块后接合法对象仍可精确提取
@@ -122,7 +133,7 @@ def test_p2_r4_1_multi_bad_blocks_linear_and_recursion_guard() -> None:
     huge = "9" * 4500
     t_huge = time.perf_counter()
     assert extract_json_object('{"bad": ' + huge + ', "good": {"ok": 1}}') == {"ok": 1}
-    assert (time.perf_counter() - t_huge) * 1000.0 < 50.0
+    assert (time.perf_counter() - t_huge) * 1000.0 < _timing_budget_ms(50.0)
 
     # 超深嵌套触发线性深度护栏，不抛 RecursionError
     with pytest.raises(ValueError, match="嵌套层级过深"):

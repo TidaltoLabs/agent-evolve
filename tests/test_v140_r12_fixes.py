@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -849,6 +850,16 @@ class _DummyJudge:
 # ---------------------------------------------------------------------------
 
 
+def _timing_budget_ms(base_ms: float) -> float:
+    """启用覆盖率跟踪或监控时按实测插桩倍率放宽绝对耗时阈值，保留线性比率校验。"""
+    if sys.gettrace() is not None:
+        return base_ms * 40.0
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None:
+        return base_ms * 40.0
+    return base_ms
+
+
 def test_r12_r2_p1_1_extract_json_object_six_on2_variants_linear() -> None:
     """P1-1：全部 6 种嵌套 `{` 变体在 n=500/1000/2000/4000/5000（含变体 6 n=999）均呈线性毫秒级。"""
     variants: list[tuple[str, Any, dict[str, int] | None]] = [
@@ -883,7 +894,9 @@ def test_r12_r2_p1_1_extract_json_object_six_on2_variants_linear() -> None:
                 samples.append((time.perf_counter() - t0) * 1000.0)
             timings[n] = min(samples)
 
-        assert timings[5000] < 50.0, f"{name} @ n=5000 耗时过高: {timings[5000]:.2f}ms (all={timings})"
+        assert timings[5000] < _timing_budget_ms(50.0), (
+            f"{name} @ n=5000 耗时过高: {timings[5000]:.2f}ms (all={timings})"
+        )
         assert timings[5000] <= max(timings[1000] * 7.0, 15.0), (
             f"{name} 疑似超线性退化: {timings}"
         )
@@ -892,21 +905,21 @@ def test_r12_r2_p1_1_extract_json_object_six_on2_variants_linear() -> None:
     p_999 = '{"a":1,' * 999 + '{"x":1}' + "}" * 999
     t0 = time.perf_counter()
     assert extract_json_object(p_999) == {"x": 1}
-    assert (time.perf_counter() - t0) * 1000.0 < 50.0
+    assert (time.perf_counter() - t0) * 1000.0 < _timing_budget_ms(50.0)
 
     # 回归 deep 2000 与 poison 30000 不退化且零 RecursionError
     with pytest.raises(ValueError, match="嵌套层级过深"):
         extract_json_object('{"a": ' * 2000 + "1" + "}" * 2000)
     t_poison = time.perf_counter()
     assert extract_json_object('{"x": ' * 1000 + "bad" + "}" * 1000 + ' {"ok": 1}') == {"ok": 1}
-    assert (time.perf_counter() - t_poison) * 1000.0 < 50.0
+    assert (time.perf_counter() - t_poison) * 1000.0 < _timing_budget_ms(50.0)
     t_poison_30k = time.perf_counter()
     assert extract_json_object('{"a":1 ' * 30000 + "}" * 30000) == {"a": 1}
-    assert (time.perf_counter() - t_poison_30k) * 1000.0 < 300.0
+    assert (time.perf_counter() - t_poison_30k) * 1000.0 < _timing_budget_ms(300.0)
     t_poison_30k_bad = time.perf_counter()
     with pytest.raises(ValueError):
         extract_json_object('{"a":1 ' * 30000 + "bad" + "}" * 30000)
-    assert (time.perf_counter() - t_poison_30k_bad) * 1000.0 < 300.0
+    assert (time.perf_counter() - t_poison_30k_bad) * 1000.0 < _timing_budget_ms(300.0)
 
 
 def test_r12_r2_p1_new_1_bom_unicode_escape_blocked_everywhere() -> None:
@@ -1138,12 +1151,12 @@ def test_r12_r3_p2_new_3_decreasing_unclosed_fences_linear() -> None:
     with pytest.raises(ValueError):
         extract_json_object(dec_core)
     ms_core = (time.perf_counter() - t0) * 1000.0
-    assert ms_core < 50.0, f"dec_core 耗时过高: {ms_core:.2f}ms"
+    assert ms_core < _timing_budget_ms(50.0), f"dec_core 耗时过高: {ms_core:.2f}ms"
 
     t1 = time.perf_counter()
     assert extract_json_object(dec_508k) == {"ok": 1}
     ms_508k = (time.perf_counter() - t1) * 1000.0
-    assert ms_508k < 80.0, f"dec_508k 耗时过高: {ms_508k:.2f}ms"
+    assert ms_508k < _timing_budget_ms(80.0), f"dec_508k 耗时过高: {ms_508k:.2f}ms"
 
     # 2. dec_fence_plus_tail：k=400 递减围栏 + 200KB 固定 ``` 尾
     tail_200k = "```\n" * 50000
@@ -1152,21 +1165,21 @@ def test_r12_r3_p2_new_3_decreasing_unclosed_fences_linear() -> None:
     with pytest.raises(ValueError):
         extract_json_object(dec_tail)
     ms_tail = (time.perf_counter() - t2) * 1000.0
-    assert ms_tail < 100.0, f"dec_fence_plus_tail 耗时过高: {ms_tail:.2f}ms"
+    assert ms_tail < _timing_budget_ms(100.0), f"dec_fence_plus_tail 耗时过高: {ms_tail:.2f}ms"
 
     # 3. 退化校验：尾部存在一行 500 反引号时，线段树仍保持 O(log k) 查找
     dec_tail_with_match = dec_tail + ("`" * 500) + '\n{"found":true}\n'
     t3 = time.perf_counter()
     assert extract_json_object(dec_tail_with_match) == {"found": True}
     ms_tail_match = (time.perf_counter() - t3) * 1000.0
-    assert ms_tail_match < 100.0, f"dec_tail_with_match 耗时过高: {ms_tail_match:.2f}ms"
+    assert ms_tail_match < _timing_budget_ms(100.0), f"dec_tail_with_match 耗时过高: {ms_tail_match:.2f}ms"
 
     # 4. 非 JSON 递减围栏同样不退化
     dec_py_tail = "".join(("`" * k) + "python\n" for k in range(500, 100, -1)) + tail_200k
     t4 = time.perf_counter()
     with pytest.raises(ValueError):
         extract_json_object(dec_py_tail)
-    assert (time.perf_counter() - t4) * 1000.0 < 100.0
+    assert (time.perf_counter() - t4) * 1000.0 < _timing_budget_ms(100.0)
 
 
 def test_r12_r3_p2_new_4_nested_unicode_rounds_fail_closed() -> None:
