@@ -51,14 +51,21 @@ def extract_sanitized_observation_summary(
     cleaned_text = cleaned_text.replace("\r", " ").replace("\n", " ").strip()
     if max_chars > 0 and len(cleaned_text) > max_chars:
         cleaned_text = cleaned_text[: max(0, max_chars - 3)] + "..."
+    clean_error_code = (
+        sanitize_verdict_markers(str(result.error_code), markers=verdict_markers)
+        if result.error_code is not None
+        else None
+    )
     summary: dict[str, Any] = {
         "ok": bool(result.ok),
-        "error_code": result.error_code,
+        "error_code": clean_error_code,
         "text_preview": cleaned_text,
         "text_len": len(str(raw_text)),
     }
     if result.summary:
-        summary["summary_keys"] = sorted(str(k) for k in result.summary)
+        summary["summary_keys"] = sorted(
+            sanitize_verdict_markers(str(k), markers=verdict_markers) for k in result.summary
+        )
     return summary
 
 
@@ -148,19 +155,22 @@ class OfflineReplayProbeRunner:
         cloned_fixture: ToolReplayFixture,
     ) -> dict[str, Any]:
         raw_stats = dict(replay_interceptor.stats_dict())
-        # 强制离线回放统计含真实 handler 调用为 0、夹具条数与命中率
+        actual_fixture = getattr(replay_interceptor, "_fixture", None)
+        eff_fixture = actual_fixture if isinstance(actual_fixture, ToolReplayFixture) else cloned_fixture
+        actual_on_miss = raw_stats.get("on_miss") or getattr(replay_interceptor, "_on_miss", self.on_miss)
+        # 强制离线回放统计含真实 handler 调用为 0、实际拦截器夹具条数/策略与命中率
         hits = int(raw_stats.get("hits", 0))
         misses = int(raw_stats.get("misses", 0))
         total = hits + misses
         raw_stats["real_handler_calls"] = 0
-        raw_stats["fixture_entries"] = len(cloned_fixture.entries)
+        raw_stats["fixture_entries"] = len(eff_fixture.entries)
         raw_stats["offline_only"] = True
-        raw_stats["on_miss"] = self.on_miss
+        raw_stats["on_miss"] = actual_on_miss
         if "hit_rate" not in raw_stats:
             raw_stats["hit_rate"] = (hits / total) if total > 0 else 0.0
         if "fixture_sha256" not in raw_stats:
             fixture_json = json.dumps(
-                cloned_fixture.to_dict(),
+                eff_fixture.to_dict(),
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -250,6 +260,8 @@ class OfflineReplayProbeRunner:
             avg_steps=avg_steps,
             notes=notes,
             replay_stats=replay_stats,
+            # 纯离线确定性回放零 LLM 调用，未显式传入 usage/cost 时不虚增预算 calls 计数
+            usage_already_recorded=(usage is None and cost_usd == 0.0),
         )
 
 
@@ -330,22 +342,24 @@ class BaseOfflineEvolveTarget:
         shadow_interceptor: ShadowWriteInterceptor,
         replay_interceptor: ToolRecordReplayInterceptor | None = None,
     ) -> ProbeResult:
-        """忽略外部可能共享的已消费游标，始终使用全新 `fixture.clone()` 执行离线回放。"""
-        _ = replay_interceptor
-        fresh_fixture = self._fixture.clone()
-        fresh_replay = ToolRecordReplayInterceptor(
-            fresh_fixture,
-            on_miss=self.probe_runner.on_miss,
-            ignore_keys=self.probe_runner.ignore_keys,
-            order=1,
-            failure_policy="fail_closed",
-        )
+        """优先尊重外部传入的 `replay_interceptor` 覆盖；缺失时使用全新 `fixture.clone()`。"""
+        if replay_interceptor is not None:
+            eff_replay = replay_interceptor
+        else:
+            fresh_fixture = self._fixture.clone()
+            eff_replay = ToolRecordReplayInterceptor(
+                fresh_fixture,
+                on_miss=self.probe_runner.on_miss,
+                ignore_keys=self.probe_runner.ignore_keys,
+                order=1,
+                failure_policy="fail_closed",
+            )
         return await self.probe_runner.run_probe(
             bundle,
             cases,
             proposal_id=proposal_id,
             shadow_interceptor=shadow_interceptor,
-            replay_interceptor=fresh_replay,
+            replay_interceptor=eff_replay,
         )
 
     async def evaluate_three_sets(

@@ -412,6 +412,7 @@ def _scan_json_dict(
     poisons = poison_positions if poison_positions is not None else []
     min_unclosed_fence_len: int | None = None
     line_end_cache = [-1, -1]
+    ws_end = 0
     pos = start
     while pos < end:
         match = _SCAN_TRIGGER_RE.search(text, pos, end)
@@ -512,37 +513,42 @@ def _scan_json_dict(
             continue
 
         if ch == "{":
-            if not cache:
-                cache.append(_build_brace_match_map(text, hit))
-            obj_end = cache[0].get(hit)
-            if obj_end is not None:
-                p_idx = bisect_right(poisons, hit)
-                has_poison = p_idx < len(poisons) and poisons[p_idx] < obj_end
-                if not has_poison:
-                    candidate = text[hit:obj_end]
-                    try:
-                        # 切片调用 scan_once，阻断 JSONDecodeError 全文 count/rfind 导致 O(n²)
-                        _check_json_depth_limit(candidate)
-                        parsed, local_end = _JSON_DECODER.scan_once(candidate, 0)  # type: ignore[attr-defined]
-                    except RecursionError as exc:
-                        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
-                    except StopIteration as exc:
-                        err_pos = hit + exc.value if isinstance(exc.value, int) else hit
-                        _record_poison(poisons, err_pos if hit < err_pos < obj_end else hit)
-                    except json.JSONDecodeError as exc:
-                        err_pos = hit + exc.pos
-                        if hit < err_pos < obj_end:
-                            _record_poison(poisons, err_pos)
-                    except ValueError as exc:
-                        if str(exc) == _JSON_RECURSION_ERROR_MSG:
-                            raise
-                        huge_match = _HUGE_INT_RE.search(candidate)
-                        poison_pos = hit + huge_match.start() if huge_match is not None else hit
-                        if hit < poison_pos < obj_end:
-                            _record_poison(poisons, poison_pos)
-                    else:
-                        if hit + local_end == obj_end and isinstance(parsed, dict):
-                            return parsed, False, obj_end
+            # 单调游标跳过首个非空白字符既非 '"' 也非 '}' 的外层 '{'，阻断嵌套 '{' 触发 O(n²)
+            if ws_end <= hit:
+                ws_end = hit + 1
+                while ws_end < end and text[ws_end] in " \t\r\n":
+                    ws_end += 1
+            if ws_end < end and text[ws_end] in ('"', "}"):
+                if not cache:
+                    cache.append(_build_brace_match_map(text, hit))
+                obj_end = cache[0].get(hit)
+                if obj_end is not None:
+                    p_idx = bisect_right(poisons, hit)
+                    if not (p_idx < len(poisons) and poisons[p_idx] < obj_end):
+                        candidate = text[hit:obj_end]
+                        try:
+                            # 切片调用 scan_once，阻断 JSONDecodeError 全文 count/rfind 导致 O(n²)
+                            _check_json_depth_limit(candidate)
+                            parsed, local_end = _JSON_DECODER.scan_once(candidate, 0)  # type: ignore[attr-defined]
+                        except RecursionError as exc:
+                            raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
+                        except StopIteration as exc:
+                            err_pos = hit + exc.value if isinstance(exc.value, int) else hit
+                            _record_poison(poisons, err_pos if hit < err_pos < obj_end else hit)
+                        except json.JSONDecodeError as exc:
+                            err_pos = hit + exc.pos
+                            if hit < err_pos < obj_end:
+                                _record_poison(poisons, err_pos)
+                        except ValueError as exc:
+                            if str(exc) == _JSON_RECURSION_ERROR_MSG:
+                                raise
+                            huge_match = _HUGE_INT_RE.search(candidate)
+                            poison_pos = hit + huge_match.start() if huge_match is not None else hit
+                            if hit < poison_pos < obj_end:
+                                _record_poison(poisons, poison_pos)
+                        else:
+                            if hit + local_end == obj_end and isinstance(parsed, dict):
+                                return parsed, False, obj_end
             if collect_outside is not None:
                 collect_outside.append(ch)
             pos = hit + 1

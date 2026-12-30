@@ -232,6 +232,17 @@ class EvolveWorkerApp:
             sample_per_set=settings.sample_per_set,
             min_holdout_samples=min(settings.sample_per_set, len(decision.pool_cases)),
         )
+        if not split.diag:
+            return {
+                "status": "skipped",
+                "exit_code": EXIT_OK,
+                "runtime_key": settings.runtime_key,
+                "tenant_scope": settings.tenant_scope,
+                "skipped": True,
+                "reason": "diag_split_empty: 小样本池切分后 diag 为空，已跳过以避免三集数据泄漏。",
+                "new_case_count": decision.new_case_count,
+                "pool_size": len(decision.pool_cases),
+            }
         budget_guard = EvolveBudgetGuard(
             max_tokens=settings.max_tokens,
             max_usd=settings.max_usd,
@@ -274,7 +285,7 @@ class EvolveWorkerApp:
         outcome = await worker.run(
             evolve_run_id=eff_run_id,
             checkpoint_id=eff_ckpt_id,
-            cases=split.diag or decision.pool_cases,
+            cases=split.diag,
             budget_guard=budget_guard,
         )
         if outcome.budget_exceeded:

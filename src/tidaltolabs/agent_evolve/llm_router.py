@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -54,6 +55,29 @@ class StrongLlmSlotConfig:
     diagnoser_override: StrongLlmSlotConfig | None = None
     proposer_override: StrongLlmSlotConfig | None = None
     judge_override: StrongLlmSlotConfig | None = None
+
+    def __post_init__(self) -> None:
+        for field_name, val in (
+            ("prompt_usd_per_1m", self.prompt_usd_per_1m),
+            ("completion_usd_per_1m", self.completion_usd_per_1m),
+            ("cached_usd_per_1m", self.cached_usd_per_1m),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val < 0.0
+            ):
+                raise ValueError(f"StrongLlmSlotConfig.{field_name} 必须为有限且 >= 0 的数值")
+        if (
+            isinstance(self.timeout_sec, bool)
+            or not isinstance(self.timeout_sec, (int, float))
+            or not math.isfinite(self.timeout_sec)
+            or self.timeout_sec <= 0.0
+        ):
+            raise ValueError("StrongLlmSlotConfig.timeout_sec 必须为有限且 > 0 的数值")
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError("StrongLlmSlotConfig.max_retries 必须为 >= 0 的整数")
 
     def for_role(self, role: LlmRole) -> StrongLlmSlotConfig:
         """解析指定强模型角色对应的最终槽位配置。"""
@@ -309,6 +333,7 @@ class EvolveLlmRouter:
         )
         cur_extra = dict(extra_body) if extra_body is not None else {}
         include_stream_options = True
+        supports_omit_stream_options = self._client_supports_omit_stream_options(client)
         stripped_params: list[str] = []
         stripped_once = False
         downgraded = False
@@ -327,7 +352,7 @@ class EvolveLlmRouter:
                 "charge_id": attempt_cid,
                 "budget_guard": None,
             }
-            if self._client_supports_omit_stream_options(client):
+            if supports_omit_stream_options:
                 kwargs["include_stream_options"] = include_stream_options
 
             try:
@@ -339,7 +364,7 @@ class EvolveLlmRouter:
                     if "response_format" in cur_extra:
                         cur_extra.pop("response_format", None)
                         removed.append("response_format")
-                    if include_stream_options:
+                    if include_stream_options and supports_omit_stream_options:
                         include_stream_options = False
                         removed.append("stream_options")
                     if removed:
@@ -374,8 +399,16 @@ class EvolveLlmRouter:
                     continue
                 self._record_accounting(role=role, usage=TokenUsage(), cost_usd=0.0, charge_id=attempt_cid)
                 raise
-            except httpx.TimeoutException:
-                self._record_accounting(role=role, usage=TokenUsage(), cost_usd=0.0, charge_id=attempt_cid)
+            except httpx.TimeoutException as exc:
+                raw_partial = getattr(exc, "partial_usage", None)
+                partial_usage = raw_partial if isinstance(raw_partial, TokenUsage) else TokenUsage()
+                partial_cost = self._compute_cost(role, cfg, partial_usage)
+                self._record_accounting(
+                    role=role,
+                    usage=partial_usage,
+                    cost_usd=partial_cost,
+                    charge_id=attempt_cid,
+                )
                 next_eff = self._next_effort(chain, current_effort) if not downgraded else None
                 if next_eff is not None:
                     current_effort = next_eff

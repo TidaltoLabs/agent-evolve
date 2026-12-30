@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
+from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS
+from tidaltolabs.agent_eval import sanitize_verdict_markers as _sanitize_verdict_markers
 
 from tidaltolabs.agent_evolve._state_core import (
     _MAX_CAS_RETRIES,
@@ -203,11 +205,21 @@ class StateStoreExperienceLibrary:
         *,
         tenant_scope: str = "global",
         namespace: str = "experience_library",
+        sanitize_verdict_markers: bool = True,
+        verdict_markers: tuple[str, ...] = DEFAULT_VERDICT_MARKERS,
     ) -> None:
         self._store = store
         self.runtime_key = validate_runtime_key(runtime_key)
         self.tenant_scope = validate_tenant_scope(tenant_scope)
         self.namespace = validate_state_namespace(namespace)
+        self.sanitize_verdict_markers = bool(sanitize_verdict_markers)
+        self.verdict_markers = tuple(verdict_markers)
+
+    def _clean(self, text: str) -> str:
+        """按配置清洗评判标记词，防止经验库与索引引发下一轮防泄密永久自锁 DoS。"""
+        if not self.sanitize_verdict_markers or not self.verdict_markers:
+            return text
+        return _sanitize_verdict_markers(text, self.verdict_markers)
 
     @staticmethod
     def _decode_records(payload: bytes | None) -> list[dict[str, Any]]:
@@ -227,10 +239,24 @@ class StateStoreExperienceLibrary:
     def _record_dedup_key(item: Mapping[str, Any]) -> str:
         kind = str(item.get("kind") or "")
         if kind == "experience":
-            return f"exp:{item.get('entry_id')}"
-        if kind == "human_review":
-            return f"rev:{item.get('checkpoint_id')}:{item.get('approved')}:{item.get('reviewer')}:{item.get('note')}"
-        return f"no:{item.get('domain')}:{item.get('checkpoint_id')}:{item.get('epoch_id')}:{item.get('reason')}"
+            parts: list[Any] = ["experience", item.get("entry_id")]
+        elif kind == "human_review":
+            parts = [
+                "human_review",
+                item.get("checkpoint_id"),
+                item.get("approved"),
+                item.get("reviewer"),
+                item.get("note"),
+            ]
+        else:
+            parts = [
+                "no_entry",
+                item.get("domain"),
+                item.get("checkpoint_id"),
+                item.get("epoch_id"),
+                item.get("reason"),
+            ]
+        return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
 
     async def _append_record(self, record: dict[str, Any]) -> None:
         def _merge(existing: bytes | None) -> bytes:
@@ -251,7 +277,9 @@ class StateStoreExperienceLibrary:
         )
 
     async def record_entry(self, entry: ExperienceEntry) -> str:
-        await self._append_record(entry.to_dict())
+        payload = entry.to_dict()
+        payload["summary"] = self._clean(str(payload["summary"]))
+        await self._append_record(payload)
         return entry.entry_id
 
     async def record_no_entry(
@@ -269,7 +297,7 @@ class StateStoreExperienceLibrary:
                 "domain": domain,
                 "checkpoint_id": checkpoint_id,
                 "epoch_id": epoch_id,
-                "reason": reason.strip() or NO_ENTRY_SENTINEL,
+                "reason": self._clean(reason.strip() or NO_ENTRY_SENTINEL),
                 "created_at": _utc_now_iso(),
             }
         )
@@ -294,7 +322,7 @@ class StateStoreExperienceLibrary:
             checkpoint_id=checkpoint_id,
             domain=target_domain,
             approved=bool(approved),
-            note=note.strip(),
+            note=self._clean(note.strip()),
             reviewer=reviewer.strip() or "human",
         )
         await self._append_record(review.to_dict())
@@ -314,7 +342,7 @@ class StateStoreExperienceLibrary:
         obj = await self._store.get_state(self.runtime_key, self.namespace, tenant_scope=self.tenant_scope)
         records = self._decode_records(obj.payload if obj is not None else None)
         lines = [
-            f"# ExperienceLibrary 索引（`{self.runtime_key}`）",
+            f"# ExperienceLibrary 索引（`{self._clean(self.runtime_key)}`）",
             "",
             "> 本文件仅保存轻量摘要；完整证据与批注托管于状态存储。",
             "",
@@ -329,17 +357,19 @@ class StateStoreExperienceLibrary:
             no_entries = [r for r in records if r.get("kind") == NO_ENTRY_SENTINEL and r.get("domain") == dom]
             rejected = sum(1 for r in reviews if not r.get("approved"))
             lines.append(
-                f"## {dom}（经验 {len(entries)} 条 / 人工批注 {len(reviews)} 条"
+                f"## {self._clean(dom)}（经验 {len(entries)} 条 / 人工批注 {len(reviews)} 条"
                 f" / 驳回 {rejected} 次 / NO_ENTRY {len(no_entries)} 条）"
             )
             lines.append("")
             for item in entries[-max_items_per_domain:]:
-                short_sum = str(item.get("summary", "")).replace("\n", " ")[:100]
-                lines.append(f"- [{item.get('attribution', '')}] `{item.get('checkpoint_id', '')}`: {short_sum}")
+                short_sum = self._clean(str(item.get("summary", ""))).replace("\n", " ")[:100]
+                ckpt = self._clean(str(item.get("checkpoint_id", "")))
+                lines.append(f"- [{item.get('attribution', '')}] `{ckpt}`: {short_sum}")
             for rev in reviews[-max_items_per_domain:]:
                 tag = "APPROVED" if rev.get("approved") else "REJECTED"
-                short_note = str(rev.get("note", "")).replace("\n", " ")[:100]
-                lines.append(f"- [HUMAN:{tag}] `{rev.get('checkpoint_id', '')}`: {short_note}")
+                short_note = self._clean(str(rev.get("note", ""))).replace("\n", " ")[:100]
+                ckpt = self._clean(str(rev.get("checkpoint_id", "")))
+                lines.append(f"- [HUMAN:{tag}] `{ckpt}`: {short_note}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 

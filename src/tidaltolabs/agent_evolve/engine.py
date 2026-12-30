@@ -122,6 +122,8 @@ class EvolveProposal:
     usage: TokenUsage = field(default_factory=TokenUsage)
     cost_usd: float = 0.0
     claims_edit: bool = True
+    usage_already_recorded: bool = False
+    recorded_budget_guard_id: int | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -271,6 +273,21 @@ class EvolveEngine:
     def _is_noop_edit(self, proposal: EvolveProposal, base_sha: str) -> bool:
         return proposal.claims_edit and proposal.bundle.compute_content_sha256() == base_sha
 
+    @staticmethod
+    def _record_budget_if_needed(
+        budget: EvolveBudgetGuard,
+        usage: TokenUsage,
+        *,
+        cost_usd: float,
+        calls: int,
+        already_recorded: bool,
+        recorded_guard_id: int | None,
+    ) -> None:
+        # 若底层 Router 已向同一 BudgetGuard 逐次记账则跳过汇总补记，防双计且保留旧目标兼容记账
+        if already_recorded and (recorded_guard_id is None or recorded_guard_id == id(budget)):
+            return
+        budget.record(usage, cost_usd=cost_usd, calls=calls)
+
     async def _evaluate_single_dimension(
         self,
         dimension: ProposalDimension,
@@ -292,7 +309,14 @@ class EvolveEngine:
         )
         if proposal is None:
             return None, None
-        budget.record(proposal.usage, cost_usd=proposal.cost_usd, calls=1)
+        self._record_budget_if_needed(
+            budget,
+            proposal.usage,
+            cost_usd=proposal.cost_usd,
+            calls=1,
+            already_recorded=proposal.usage_already_recorded,
+            recorded_guard_id=proposal.recorded_budget_guard_id,
+        )
 
         if self._is_noop_edit(proposal, base_sha):
             return (
@@ -328,7 +352,14 @@ class EvolveEngine:
                     ),
                     proposal,
                 )
-            budget.record(retry_proposal.usage, cost_usd=retry_proposal.cost_usd, calls=1)
+            self._record_budget_if_needed(
+                budget,
+                retry_proposal.usage,
+                cost_usd=retry_proposal.cost_usd,
+                calls=1,
+                already_recorded=retry_proposal.usage_already_recorded,
+                recorded_guard_id=retry_proposal.recorded_budget_guard_id,
+            )
             proposal = retry_proposal
             if self._is_noop_edit(proposal, base_sha):
                 return (
@@ -386,7 +417,14 @@ class EvolveEngine:
             fixture = self.config.replay_fixture
             fixture_entries = len(fixture.entries) if fixture is not None else None
             probe = attach_replay_stats_if_missing(probe, replay_interceptor, fixture_entries=fixture_entries)
-        budget.record(probe.usage, cost_usd=probe.cost_usd, calls=1)
+        self._record_budget_if_needed(
+            budget,
+            probe.usage,
+            cost_usd=probe.cost_usd,
+            calls=1,
+            already_recorded=probe.usage_already_recorded,
+            recorded_guard_id=probe.recorded_budget_guard_id,
+        )
         shadow_records = interceptor.records or probe.shadow_records
 
         if probe.unsafe_reason:
@@ -404,7 +442,14 @@ class EvolveEngine:
             )
 
         cand_eval = await self.target.evaluate_three_sets(proposal.bundle, diag_cases=cases)
-        budget.record(cand_eval.usage, cost_usd=cand_eval.cost_usd, calls=1)
+        self._record_budget_if_needed(
+            budget,
+            cand_eval.usage,
+            cost_usd=cand_eval.cost_usd,
+            calls=1,
+            already_recorded=cand_eval.usage_already_recorded,
+            recorded_guard_id=cand_eval.recorded_budget_guard_id,
+        )
 
         verdict = self.gate.evaluate(
             baseline_diag=baseline_eval.diag,
@@ -499,7 +544,14 @@ class EvolveEngine:
             result_evidence_dir = None
 
         baseline_eval = await self.target.evaluate_three_sets(base_bundle, diag_cases=cases)
-        budget.record(baseline_eval.usage, cost_usd=baseline_eval.cost_usd, calls=1)
+        self._record_budget_if_needed(
+            budget,
+            baseline_eval.usage,
+            cost_usd=baseline_eval.cost_usd,
+            calls=1,
+            already_recorded=baseline_eval.usage_already_recorded,
+            recorded_guard_id=baseline_eval.recorded_budget_guard_id,
+        )
         base_sha = base_bundle.compute_content_sha256()
 
         dim_kwargs: dict[str, Any] = {

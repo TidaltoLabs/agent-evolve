@@ -205,6 +205,8 @@ class ProbeResult:
     notes: str = ""
     unsafe_reason: str | None = None
     replay_stats: Mapping[str, Any] | None = None
+    usage_already_recorded: bool = False
+    recorded_budget_guard_id: int | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.replay_stats is not None:
@@ -234,6 +236,8 @@ class ThreeSetEvaluation:
     cost_usd: float = 0.0
     tool_error_rate: float = 0.0
     avg_steps: float = 0.0
+    usage_already_recorded: bool = False
+    recorded_budget_guard_id: int | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """导出为 JSON 友好字典结构（透传 `failure_breakdown` 与 `sample_notes`）。"""

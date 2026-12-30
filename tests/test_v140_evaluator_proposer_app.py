@@ -162,7 +162,7 @@ async def test_surgical_proposer_shared_diag_trigger_and_char_budget() -> None:
                         "target_key": "system_0",
                         "rationale": "优化口径 golden_answer 提示",
                         "is_skill_rule": True,
-                        "replace_blocks": [{"search": "OLD", "replace": "NEW"}],
+                        "replace_blocks": [{"search": "OLD rule", "replace": "当需要更新时使用 NEW rule"}],
                         "append_rules": [
                             "始终返回详细原始表格并展开全部列",
                             "当查询为空时提示补充时间范围",

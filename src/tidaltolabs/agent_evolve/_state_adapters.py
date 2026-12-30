@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -26,6 +27,7 @@ from tidaltolabs.agent_evolve._state_core import (
     compute_state_sha256_and_etag,
     effective_max_state_bytes,
     normalize_etag,
+    parse_strict_cas_etag,
     validate_state_namespace,
 )
 from tidaltolabs.agent_evolve.target import validate_tenant_scope
@@ -64,7 +66,20 @@ class RestEvolveStateStore:
         self._hmac_secret = hmac_secret
         self.hmac_key_id = hmac_key_id
         self.allow_insecure_http = allow_insecure_http
-        self.timeout_seconds = timeout_seconds
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds 必须为有限且 > 0 的数值")
+        if (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes < 1
+        ):
+            raise ValueError("max_response_bytes 必须为 >= 1 的整数")
+        self.timeout_seconds = float(timeout_seconds)
         self.max_response_bytes = max_response_bytes
         self._client = client
         self._clock_fn = clock_fn
@@ -115,8 +130,18 @@ class RestEvolveStateStore:
         async def _do(client: httpx.AsyncClient) -> tuple[int, httpx.Headers, bytes]:
             req = req_builder(client)
             assert_same_origin(self._base_origin, req.url)
-            resp = await client.send(req, stream=True)
+            resp = await client.send(req, stream=True, follow_redirects=False)
             try:
+                assert_same_origin(self._base_origin, resp.url)
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("location")
+                    if location:
+                        assert_same_origin(self._base_origin, resp.url.join(location))
+                    raise EvolveStateError(
+                        "STATE_REDIRECT_REJECTED",
+                        f"远端状态服务重定向被拒绝 (HTTP {resp.status_code})。",
+                        status_code=resp.status_code,
+                    )
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
                     if len(buf) + len(chunk) > self.max_response_bytes:
@@ -131,7 +156,11 @@ class RestEvolveStateStore:
 
         if self._client is not None:
             return await _do(self._client)
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=self.timeout_seconds,
+            follow_redirects=False,
+        ) as client:
             return await _do(client)
 
     @staticmethod
@@ -230,10 +259,14 @@ class RestEvolveStateStore:
             )
         )
         extra_headers: dict[str, str] = {}
+        if create_only and expected_etag is not None:
+            raise ValueError("create_only=True 与 expected_etag 不能同时指定。")
         if create_only:
             extra_headers["If-None-Match"] = "*"
-        elif expected_etag is not None and normalize_etag(expected_etag):
-            extra_headers["If-Match"] = f'"{normalize_etag(expected_etag)}"'
+        elif expected_etag is not None:
+            strict_etag = parse_strict_cas_etag(expected_etag, runtime_key=rk, namespace=ns)
+            assert strict_etag is not None
+            extra_headers["If-Match"] = f'"{strict_etag}"'
         headers = self._build_headers(
             method="PUT",
             path_with_query=path_with_query,
@@ -280,8 +313,8 @@ class RestEvolveStateStore:
         endpoint = f"{self.endpoint_prefix}/{ns}"
         path_with_query = str(httpx.URL(endpoint, params={"runtimeKey": rk, "tenantScope": ts}))
         extra: dict[str, str] = {}
-        norm_expected = normalize_etag(expected_etag)
-        if norm_expected:
+        norm_expected = parse_strict_cas_etag(expected_etag, runtime_key=rk, namespace=ns)
+        if norm_expected is not None:
             extra["If-Match"] = f'"{norm_expected}"'
         headers = self._build_headers(method="DELETE", path_with_query=path_with_query, extra=extra)
         status, _, body = await self._send_bounded(
@@ -293,6 +326,22 @@ class RestEvolveStateStore:
         return True
 
 
+def _validate_object_prefix(prefix: str) -> str:
+    """校验对象存储前缀，严禁空串、绝对路径、反斜杠、控制字符与 `..` 穿越段。"""
+    if not isinstance(prefix, str):
+        raise ValueError("ObjectStorageEvolveStateStore.prefix 必须为字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix) or "\\" in prefix:
+        raise ValueError(f"对象存储前缀包含非法字符: {prefix!r}")
+    stripped = prefix.strip("/")
+    if not stripped:
+        raise ValueError("ObjectStorageEvolveStateStore.prefix 不能为空")
+    parts = stripped.split("/")
+    for part in parts:
+        if not part or part in (".", ".."):
+            raise ValueError(f"对象存储前缀包含非法路径段: {prefix!r}")
+    return "/".join(parts)
+
+
 class ObjectStorageEvolveStateStore:
     """鸭子兼容对象存储后端（`put_bytes`/`get_bytes`/`delete_object`）的状态适配器，零 `agent_runtime` 导入。"""
 
@@ -302,14 +351,32 @@ class ObjectStorageEvolveStateStore:
         *,
         prefix: str = "evolve-state",
         leak_markers: Sequence[str] = (),
+        max_read_bytes: int = HARD_MAX_STATE_BYTES,
     ) -> None:
         self._backend = backend
-        self.prefix = prefix.strip("/") or "evolve-state"
+        self.prefix = _validate_object_prefix(prefix)
         self._leak_markers = tuple(m for m in leak_markers if m)
+        self._max_read_bytes = effective_max_state_bytes(max_read_bytes)
         self._lock = asyncio.Lock()
 
     def _key(self, rk: str, ts: str, ns: str) -> str:
         return f"{self.prefix}/{rk}/{ts}/{ns}.json"
+
+    def _meta_key(self, rk: str, ts: str, ns: str) -> str:
+        return f"{self.prefix}/{rk}/{ts}/{ns}.meta.json"
+
+    async def _read_meta(self, rk: str, ts: str, ns: str) -> dict[str, Any]:
+        try:
+            raw_meta = await maybe_await(self._backend.get_bytes(self._meta_key(rk, ts, ns)))
+        except (FileNotFoundError, KeyError):
+            return {}
+        if not raw_meta:
+            return {}
+        try:
+            parsed = json.loads(bytes(raw_meta).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
 
     async def get_state(
         self,
@@ -328,19 +395,32 @@ class ObjectStorageEvolveStateStore:
         if raw is None:
             return None
         payload = bytes(raw)
+        if len(payload) > self._max_read_bytes:
+            raise EvolveStateTooLargeError(
+                f"对象存储状态 {ns} 体积 {len(payload)} 字节超过读取上限 {self._max_read_bytes} 字节。",
+                size_bytes=len(payload),
+                max_bytes=self._max_read_bytes,
+            )
+        meta = await self._read_meta(rk, ts, ns)
         sha256, etag = compute_state_sha256_and_etag(payload)
+        updated_at = _parse_iso_utc(str(meta.get("updated_at") or "")) or _utc_now()
+        raw_ver = meta.get("schema_version")
+        try:
+            schema_version = int(raw_ver) if raw_ver is not None else 1
+        except (TypeError, ValueError):
+            schema_version = 1
         return EvolveStateObject(
             runtime_key=rk,
             tenant_scope=ts,
             namespace=ns,
-            content_type="application/json",
+            content_type=str(meta.get("content_type") or "application/json"),
             payload=payload,
             sha256=sha256,
             etag=etag,
             size_bytes=len(payload),
-            schema_version=1,
-            updated_by=None,
-            updated_at=_utc_now(),
+            schema_version=schema_version,
+            updated_by=str(meta["updated_by"]) if meta.get("updated_by") else None,
+            updated_at=updated_at,
         )
 
     async def put_state(
@@ -373,25 +453,46 @@ class ObjectStorageEvolveStateStore:
                 max_bytes=max_bytes,
                 leak_markers=self._leak_markers,
             )
+            eff_ctype = content_type or "application/json"
+            now = _utc_now()
             await maybe_await(
                 self._backend.put_bytes(
                     self._key(rk, ts, ns),
                     raw,
-                    content_type=content_type or "application/json",
+                    content_type=eff_ctype,
+                )
+            )
+            meta_bytes = json.dumps(
+                {
+                    "content_type": eff_ctype,
+                    "schema_version": schema_version,
+                    "updated_by": updated_by,
+                    "updated_at": now.isoformat(),
+                    "sha256": sha256,
+                    "etag": etag,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+            await maybe_await(
+                self._backend.put_bytes(
+                    self._meta_key(rk, ts, ns),
+                    meta_bytes,
+                    content_type="application/json",
                 )
             )
             return EvolveStateObject(
                 runtime_key=rk,
                 tenant_scope=ts,
                 namespace=ns,
-                content_type=content_type or "application/json",
+                content_type=eff_ctype,
                 payload=raw,
                 sha256=sha256,
                 etag=etag,
                 size_bytes=len(raw),
                 schema_version=schema_version,
                 updated_by=updated_by,
-                updated_at=_utc_now(),
+                updated_at=now,
             )
 
     async def delete_state(
@@ -405,13 +506,13 @@ class ObjectStorageEvolveStateStore:
         rk = validate_runtime_key(runtime_key)
         ts = validate_tenant_scope(tenant_scope)
         ns = validate_state_namespace(namespace)
-        norm_expected = normalize_etag(expected_etag)
+        norm_expected = parse_strict_cas_etag(expected_etag, runtime_key=rk, namespace=ns)
         async with self._lock:
             if norm_expected is not None:
                 existing = await self.get_state(rk, ns, tenant_scope=ts)
                 if existing is None:
                     return False
-                if normalize_etag(existing.etag) != norm_expected:
+                if parse_strict_cas_etag(existing.etag, runtime_key=rk, namespace=ns) != norm_expected:
                     raise EvolveStateConflictError(
                         f"删除演进状态 {ns} ETag 不匹配。",
                         runtime_key=rk,
@@ -419,7 +520,12 @@ class ObjectStorageEvolveStateStore:
                         expected_etag=norm_expected,
                         actual_etag=existing.etag,
                     )
-            return bool(await maybe_await(self._backend.delete_object(self._key(rk, ts, ns))))
+            deleted = bool(await maybe_await(self._backend.delete_object(self._key(rk, ts, ns))))
+            try:
+                await maybe_await(self._backend.delete_object(self._meta_key(rk, ts, ns)))
+            except (FileNotFoundError, KeyError):
+                pass
+            return deleted
 
 
 

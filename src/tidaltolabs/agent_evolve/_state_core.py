@@ -16,7 +16,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +24,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
 
+from tidaltolabs.agent_evolve._scan_helpers import scan_bytes_and_json_markers
 from tidaltolabs.agent_evolve.target import validate_tenant_scope
 
 VALID_STATE_NAMESPACES: frozenset[str] = frozenset(
@@ -40,7 +41,6 @@ HARD_MAX_STATE_BYTES: int = 16 * 1024 * 1024
 _MAX_CAS_RETRIES = 3
 
 _STATE_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 
 def _utc_now() -> datetime:
@@ -171,17 +171,66 @@ def compute_state_sha256_and_etag(payload: bytes) -> tuple[str, str]:
 
 
 def normalize_etag(raw_etag: str | None) -> str | None:
-    """归一化 HTTP `If-Match` / `expected_etag`（剥离弱前缀与首尾双引号）。"""
+    """宽松归一化 HTTP 响应 `ETag` 展示值（剥离弱前缀与首尾双引号）。"""
     if raw_etag is None:
         return None
     cleaned = raw_etag.strip()
     if not cleaned:
         return None
-    if cleaned.startswith("W/"):
+    if cleaned.startswith(("W/", "w/")):
         cleaned = cleaned[2:].strip()
     if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
         cleaned = cleaned[1:-1]
     return cleaned.strip() or None
+
+
+def parse_strict_cas_etag(
+    raw_etag: str | None,
+    *,
+    runtime_key: str | None = None,
+    namespace: str | None = None,
+) -> str | None:
+    """严格解析 CAS `expected_etag`：拒绝空引号 `""`、纯空白与弱 ETag（`W/`）。"""
+    if raw_etag is None:
+        return None
+    if not isinstance(raw_etag, str):
+        raise EvolveStateConflictError(
+            "expected_etag 必须为强 ETag 字符串。",
+            runtime_key=runtime_key,
+            namespace=namespace,
+        )
+    cleaned = raw_etag.strip()
+    if not cleaned:
+        raise EvolveStateConflictError(
+            "expected_etag 不能为空或纯空白。",
+            runtime_key=runtime_key,
+            namespace=namespace,
+            expected_etag=raw_etag,
+        )
+    if cleaned.startswith(("W/", "w/")):
+        raise EvolveStateConflictError(
+            "CAS 校验拒绝弱 ETag（W/）。",
+            runtime_key=runtime_key,
+            namespace=namespace,
+            expected_etag=raw_etag,
+        )
+    if cleaned.startswith('"') or cleaned.endswith('"'):
+        if len(cleaned) < 2 or not (cleaned.startswith('"') and cleaned.endswith('"')):
+            raise EvolveStateConflictError(
+                "expected_etag 双引号格式非法。",
+                runtime_key=runtime_key,
+                namespace=namespace,
+                expected_etag=raw_etag,
+            )
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned or '"' in cleaned or any(ch.isspace() for ch in cleaned):
+        raise EvolveStateConflictError(
+            "expected_etag 必须为非空强 ETag（严禁空引号跳过 CAS）。",
+            runtime_key=runtime_key,
+            namespace=namespace,
+            expected_etag=raw_etag,
+        )
+    return cleaned
 
 
 def scan_state_leak_markers(
@@ -190,19 +239,15 @@ def scan_state_leak_markers(
     *,
     namespace: str | None = None,
 ) -> None:
-    """执行私钥头与大小写不敏感防泄密标记词纯文本扫描。"""
-    try:
-        text = payload.decode("utf-8")
-    except UnicodeDecodeError:
-        return
-    if _PRIVATE_KEY_RE.search(text):
-        raise EvolveStateLeakageError("演进状态载荷疑似包含明文私钥，已拒绝写入。", namespace=namespace)
-    if not markers:
-        return
-    low = text.lower()
-    for marker in markers:
-        if marker and marker.lower() in low:
-            raise EvolveStateLeakageError("演进状态载荷命中防泄密标记词，已拒绝写入。", namespace=namespace)
+    """执行字节正则、严格 UTF-8 拒收、JSON Unicode 转义展开与大小写不敏感标记词扫描。"""
+    scan_bytes_and_json_markers(
+        payload,
+        markers=markers,
+        reject_invalid_utf8=True,
+        check_markers=True,
+        error_factory=lambda msg: EvolveStateLeakageError(msg, namespace=namespace),
+        label=f"演进状态载荷({namespace or 'state'})",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +316,8 @@ def _check_cas_and_guards(
     leak_markers: Sequence[str],
 ) -> tuple[str, str]:
     eff_max = effective_max_state_bytes(max_bytes)
+    if create_only and expected_etag is not None:
+        raise ValueError("create_only=True 与 expected_etag 不能同时指定。")
     if len(payload) > eff_max:
         raise EvolveStateTooLargeError(
             f"演进状态 {namespace} 体积 {len(payload)} 字节超过上限 {eff_max} 字节。",
@@ -278,7 +325,7 @@ def _check_cas_and_guards(
             max_bytes=eff_max,
         )
     scan_state_leak_markers(payload, leak_markers, namespace=namespace)
-    norm_expected = normalize_etag(expected_etag)
+    norm_expected = parse_strict_cas_etag(expected_etag, runtime_key=runtime_key, namespace=namespace)
     if create_only and existing is not None:
         raise EvolveStateConflictError(
             f"演进状态 {namespace} 已存在，If-None-Match 仅新建写入冲突。",
@@ -288,7 +335,12 @@ def _check_cas_and_guards(
             actual_etag=existing.etag,
         )
     if norm_expected is not None:
-        if existing is None or normalize_etag(existing.etag) != norm_expected:
+        actual_strict = (
+            parse_strict_cas_etag(existing.etag, runtime_key=runtime_key, namespace=namespace)
+            if existing is not None
+            else None
+        )
+        if existing is None or actual_strict != norm_expected:
             raise EvolveStateConflictError(
                 f"演进状态 {namespace} ETag 不匹配。",
                 runtime_key=runtime_key,
@@ -377,12 +429,15 @@ class InMemoryEvolveStateStore:
         rk = validate_runtime_key(runtime_key)
         ts = validate_tenant_scope(tenant_scope)
         ns = validate_state_namespace(namespace)
-        norm_expected = normalize_etag(expected_etag)
+        norm_expected = parse_strict_cas_etag(expected_etag, runtime_key=rk, namespace=ns)
         async with self._lock:
             existing = self._items.get((rk, ts, ns))
             if existing is None:
                 return False
-            if norm_expected is not None and normalize_etag(existing.etag) != norm_expected:
+            if (
+                norm_expected is not None
+                and parse_strict_cas_etag(existing.etag, runtime_key=rk, namespace=ns) != norm_expected
+            ):
                 raise EvolveStateConflictError(
                     f"删除演进状态 {ns} ETag 不匹配。",
                     runtime_key=rk,
@@ -544,12 +599,15 @@ class FileEvolveStateStore:
         rk = validate_runtime_key(runtime_key)
         ts = validate_tenant_scope(tenant_scope)
         ns = validate_state_namespace(namespace)
-        norm_expected = normalize_etag(expected_etag)
+        norm_expected = parse_strict_cas_etag(expected_etag, runtime_key=rk, namespace=ns)
         async with self._lock:
             existing = self._read_locked(rk, ts, ns)
             if existing is None:
                 return False
-            if norm_expected is not None and normalize_etag(existing.etag) != norm_expected:
+            if (
+                norm_expected is not None
+                and parse_strict_cas_etag(existing.etag, runtime_key=rk, namespace=ns) != norm_expected
+            ):
                 raise EvolveStateConflictError(
                     f"删除演进状态 {ns} ETag 不匹配。",
                     runtime_key=rk,
@@ -573,8 +631,12 @@ async def copy_evolve_state(
     dry_run: bool = False,
     max_bytes: int = DEFAULT_MAX_STATE_BYTES,
     leak_markers: Sequence[str] = (),
+    expected_etags: Mapping[str, str] | None = None,
+    create_only: bool = False,
 ) -> dict[str, Any]:
-    """无预设方向的通用状态迁移工具（支持体积与防泄密预检、`dry_run` 模式）。"""
+    """无预设方向的通用状态迁移工具（两阶段预检后再写入，支持可选目标 CAS 保护）。"""
+    if create_only and expected_etags:
+        raise ValueError("create_only=True 与 expected_etags 不能同时指定。")
     rk = validate_runtime_key(runtime_key)
     ts = validate_tenant_scope(tenant_scope)
     eff_max = effective_max_state_bytes(max_bytes)
@@ -583,7 +645,8 @@ async def copy_evolve_state(
         for ns in (namespaces if namespaces is not None else sorted(VALID_STATE_NAMESPACES))
     )
 
-    copied: list[str] = []
+    # 阶段 1：全量读取与体积/防泄密/CAS 参数预检，任一项失败时目标存储保持零写入
+    staged: list[tuple[str, EvolveStateObject, str | None]] = []
     skipped_missing: list[str] = []
     details: dict[str, dict[str, Any]] = {}
     for ns in target_ns_list:
@@ -598,7 +661,14 @@ async def copy_evolve_state(
                 max_bytes=eff_max,
             )
         scan_state_leak_markers(obj.payload, leak_markers, namespace=ns)
+        raw_exp = expected_etags.get(ns) if expected_etags is not None else None
+        norm_exp = parse_strict_cas_etag(raw_exp, runtime_key=rk, namespace=ns)
         details[ns] = {"size_bytes": len(obj.payload), "sha256": obj.sha256, "dry_run": dry_run}
+        staged.append((ns, obj, norm_exp))
+
+    # 阶段 2：全量预检通过后才执行目标写入
+    copied: list[str] = []
+    for ns, obj, norm_exp in staged:
         if not dry_run:
             saved = await target_store.put_state(
                 rk,
@@ -608,6 +678,8 @@ async def copy_evolve_state(
                 content_type=obj.content_type,
                 schema_version=obj.schema_version,
                 updated_by=obj.updated_by,
+                expected_etag=norm_exp,
+                create_only=create_only,
                 max_bytes=eff_max,
             )
             details[ns]["target_etag"] = saved.etag
@@ -639,6 +711,7 @@ __all__ = [
     "copy_evolve_state",
     "effective_max_state_bytes",
     "normalize_etag",
+    "parse_strict_cas_etag",
     "scan_state_leak_markers",
     "validate_state_namespace",
 ]

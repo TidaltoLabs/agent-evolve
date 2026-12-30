@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,12 +23,24 @@ from tidaltolabs.agent_evolve.proposal_helpers import (
     extract_json_object,
 )
 
+_DEFAULT_TRIGGER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|[，。；：、！？\s(（])当(?!前|然|中|天|日|月|年|初|下)[^，。；\n]{1,24}时"),
+    re.compile(r"(?:^|[，。；：、！？\s(（])若(?!干|是说)[^，。；\n]{1,24}(?:则|时|就|应|请)"),
+    re.compile(r"如果"),
+    re.compile(r"仅在[^，。；\n]{1,30}(?:时|下)"),
+    re.compile(r"遇到[^，。；\n]{1,30}(?:时|后|则)"),
+    re.compile(r"在[^，。；\n]{1,30}情况下"),
+    re.compile(r"触发条件"),
+    re.compile(r"\bwhen\b", re.IGNORECASE),
+    re.compile(r"\bonly\s+when\b", re.IGNORECASE),
+    re.compile(r"\bif\b", re.IGNORECASE),
+    re.compile(r"\btrigger(?:ed|s)?\b", re.IGNORECASE),
+)
+
 _DEFAULT_TRIGGER_KEYWORDS: tuple[str, ...] = (
-    "当",
     "如果",
-    "若",
     "仅在",
-    "触发",
+    "触发条件",
     "遇到",
     "when ",
     "if ",
@@ -34,9 +49,23 @@ _DEFAULT_TRIGGER_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def _has_trigger_clause(rule_text: str, keywords: Sequence[str]) -> bool:
-    low = rule_text.strip().lower()
-    return any(kw.lower() in low for kw in keywords)
+def _has_trigger_clause(rule_text: str, keywords: Sequence[str], *, use_default_patterns: bool) -> bool:
+    text = rule_text.strip()
+    if not text:
+        return False
+    if use_default_patterns:
+        return any(pat.search(text) for pat in _DEFAULT_TRIGGER_PATTERNS)
+    low = text.lower()
+    for kw in keywords:
+        kw_clean = kw.strip().lower()
+        if not kw_clean:
+            continue
+        if kw_clean.isascii():
+            if re.search(rf"\b{re.escape(kw_clean)}\b", low):
+                return True
+        elif kw_clean in low:
+            return True
+    return False
 
 
 class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
@@ -75,9 +104,16 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
         self.skill_trigger_required = bool(skill_trigger_required)
         self.skill_prompt_prefixes = tuple(skill_prompt_prefixes)
         self.trigger_keywords = tuple(trigger_keywords)
+        self._use_default_trigger_patterns = self.trigger_keywords == _DEFAULT_TRIGGER_KEYWORDS
+        self._round_epoch = 0
         self.domain = domain
         self.verdict_markers = tuple(verdict_markers)
         self.max_evidence_chars = max_evidence_chars
+
+    def clear_diagnosis_cache(self) -> None:
+        """清空诊断缓存并递增轮次纪元，防止跨轮复用同实例时 charge_id 碰撞。"""
+        super().clear_diagnosis_cache()
+        self._round_epoch += 1
 
     def _summarize_evidence(self, reader: EvidenceReader) -> str:
         parts: list[str] = []
@@ -124,11 +160,14 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
                 ),
             },
         ]
+        ev_sha = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()[:12]
+        diag_nonce = uuid.uuid4().hex[:8]
+        eff_cid = f"{charge_id}:{ev_sha}:r{self._round_epoch}:{diag_nonce}"
         res = await self.llm_router.complete(
             "diagnoser",
             messages,
             extra_body={"response_format": {"type": "json_object"}},
-            charge_id=charge_id,
+            charge_id=eff_cid,
         )
         try:
             parsed = extract_json_object(res.content)
@@ -136,6 +175,8 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
             parsed = {"raw_diagnosis": res.content[:500]}
         parsed["_usage"] = res.usage
         parsed["_cost_usd"] = res.cost_usd
+        parsed["_ev_sha"] = ev_sha
+        parsed["_diag_nonce"] = diag_nonce
         return parsed
 
     def _is_skill_target(self, key: str) -> bool:
@@ -159,10 +200,53 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
             cleaned = item.strip()
             if not cleaned:
                 continue
-            if enforce_trigger and not _has_trigger_clause(cleaned, self.trigger_keywords):
+            if enforce_trigger and not _has_trigger_clause(
+                cleaned,
+                self.trigger_keywords,
+                use_default_patterns=self._use_default_trigger_patterns,
+            ):
                 filtered += 1
                 continue
             kept.append(cleaned)
+        return kept, filtered
+
+    def _filter_replace_blocks(
+        self,
+        target_key: str,
+        replace_blocks: Sequence[Mapping[str, Any]],
+        *,
+        require_trigger_flag: bool,
+    ) -> tuple[list[Mapping[str, Any]], int]:
+        """对 `replace_blocks` 的新增文本行同样执行触发条件核验，堵住替换绕过。"""
+        enforce_trigger = self.skill_trigger_required and (
+            require_trigger_flag or self._is_skill_target(target_key)
+        )
+        if not enforce_trigger:
+            return list(replace_blocks), 0
+        kept: list[Mapping[str, Any]] = []
+        filtered = 0
+        for block in replace_blocks:
+            search_text = block.get("search")
+            replace_text = block.get("replace")
+            if not isinstance(search_text, str) or not isinstance(replace_text, str):
+                continue
+            old_lines = {line.strip() for line in search_text.splitlines() if line.strip()}
+            added_lines = [
+                line.strip()
+                for line in replace_text.splitlines()
+                if line.strip() and line.strip() not in old_lines
+            ]
+            if any(
+                not _has_trigger_clause(
+                    line,
+                    self.trigger_keywords,
+                    use_default_patterns=self._use_default_trigger_patterns,
+                )
+                for line in added_lines
+            ):
+                filtered += 1
+                continue
+            kept.append(block)
         return kept, filtered
 
     def _apply_with_char_guard(
@@ -237,23 +321,36 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
             },
         ]
         bundle_sha = base_bundle.compute_content_sha256()[:12]
+        ev_sha = str(diagnosis.get("_ev_sha") or "") if isinstance(diagnosis, Mapping) else ""
+        diag_nonce = str(diagnosis.get("_diag_nonce") or "") if isinstance(diagnosis, Mapping) else ""
+        if not ev_sha:
+            raw_diag = json.dumps(diag_summary, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ev_sha = hashlib.sha256(raw_diag).hexdigest()[:12]
+        if not diag_nonce:
+            diag_nonce = uuid.uuid4().hex[:8]
         res = await self.llm_router.complete(
             "proposer",
             messages,
             extra_body={"response_format": {"type": "json_object"}},
-            charge_id=f"propose:{dimension}:{bundle_sha}:a{attempt}",
+            charge_id=f"propose:{dimension}:{bundle_sha}:{ev_sha}:r{self._round_epoch}:{diag_nonce}:a{attempt}",
         )
         parsed = extract_json_object(res.content)
         target_key = str(parsed.get("target_key") or self.target_prompt_key).strip() or self.target_prompt_key
         raw_replaces = parsed.get("replace_blocks") or ()
-        replace_blocks = [item for item in raw_replaces if isinstance(item, Mapping)]
+        replace_blocks_raw = [item for item in raw_replaces if isinstance(item, Mapping)]
         raw_rules = parsed.get("append_rules") or ()
         require_trigger_flag = bool(parsed.get("is_skill_rule", False))
-        filtered_rules, filtered_count = self._filter_append_rules(
+        replace_blocks, filtered_replace_count = self._filter_replace_blocks(
+            target_key,
+            replace_blocks_raw,
+            require_trigger_flag=require_trigger_flag,
+        )
+        filtered_rules, filtered_rule_count = self._filter_append_rules(
             target_key,
             raw_rules if isinstance(raw_rules, Sequence) and not isinstance(raw_rules, (str, bytes)) else (),
             require_trigger_flag=require_trigger_flag,
         )
+        filtered_count = filtered_replace_count + filtered_rule_count
         updated_prompts, _changed, budget_capped = self._apply_with_char_guard(
             base_bundle.system_prompts,
             target_key=target_key,
@@ -279,6 +376,7 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
             tool_refs=base_bundle.tool_refs,
         )
         usage = res.usage if isinstance(res.usage, TokenUsage) else TokenUsage()
+        router_guard = self.llm_router.budget_guard
         return EvolveProposal(
             proposal_id=proposal_id,
             dimension=dimension,
@@ -289,6 +387,8 @@ class LlmSurgicalProposalGenerator(SharedDiagnosisProposalGenerator):
             usage=usage,
             cost_usd=res.cost_usd,
             claims_edit=bool(parsed.get("claims_edit", True)),
+            usage_already_recorded=router_guard is not None,
+            recorded_budget_guard_id=id(router_guard) if router_guard is not None else None,
         )
 
 

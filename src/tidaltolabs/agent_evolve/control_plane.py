@@ -443,8 +443,19 @@ class RestCheckpointPublisher:
                 )
                 req = client.build_request("POST", endpoint, content=body_bytes, headers=headers)
             assert_same_origin(self._base_origin, req.url)
-            resp = await client.send(req, stream=True)
+            resp = await client.send(req, stream=True, follow_redirects=False)
             try:
+                assert_same_origin(self._base_origin, resp.url)
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("location")
+                    if location:
+                        assert_same_origin(self._base_origin, resp.url.join(location))
+                    raise _sanitize_request_error(
+                        resp.status_code,
+                        req.method,
+                        req.url,
+                        "REST checkpoint publisher redirect rejected",
+                    )
                 if resp.status_code >= 400:
                     raise _sanitize_request_error(
                         resp.status_code,
@@ -470,6 +481,7 @@ class RestCheckpointPublisher:
         async with httpx.AsyncClient(
             base_url=self.config.base_url,
             timeout=self.config.timeout_seconds,
+            follow_redirects=False,
         ) as client:
             return await _send(client)
 
@@ -593,8 +605,19 @@ class RestReviewFeedbackSyncer:
         async def _fetch(client: httpx.AsyncClient) -> Any:
             req = client.build_request("GET", path_with_query, headers=headers)
             assert_same_origin(self._base_origin, req.url)
-            resp = await client.send(req, stream=True)
+            resp = await client.send(req, stream=True, follow_redirects=False)
             try:
+                assert_same_origin(self._base_origin, resp.url)
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("location")
+                    if location:
+                        assert_same_origin(self._base_origin, resp.url.join(location))
+                    raise _sanitize_request_error(
+                        resp.status_code,
+                        req.method,
+                        req.url,
+                        "REST review feedback syncer redirect rejected",
+                    )
                 if resp.status_code >= 400:
                     raise _sanitize_request_error(
                         resp.status_code,
@@ -616,6 +639,7 @@ class RestReviewFeedbackSyncer:
             async with httpx.AsyncClient(
                 base_url=self.config.base_url,
                 timeout=self.config.timeout_seconds,
+                follow_redirects=False,
             ) as client:
                 parsed = await _fetch(client)
 

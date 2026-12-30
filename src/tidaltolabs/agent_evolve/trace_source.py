@@ -496,7 +496,7 @@ class RestTraceSource:
             request = client.build_request("GET", path_with_query, headers=headers)
             assert_same_origin(base_origin, request.url)
             try:
-                resp = await client.send(request, stream=True)
+                resp = await client.send(request, stream=True, follow_redirects=False)
             except httpx.TransportError as exc:
                 last_error = exc
                 if attempt >= self.config.max_retries:
@@ -505,6 +505,16 @@ class RestTraceSource:
                 continue
 
             try:
+                assert_same_origin(base_origin, resp.url)
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("location")
+                    if location:
+                        assert_same_origin(base_origin, resp.url.join(location))
+                    raise httpx.HTTPStatusError(
+                        f"REST trace source redirect rejected (HTTP {resp.status_code})",
+                        request=httpx.Request(request.method, request.url),
+                        response=httpx.Response(resp.status_code),
+                    )
                 if resp.status_code == 429 or 500 <= resp.status_code < 600:
                     # 构造不含 Authorization/HMAC 凭据头的错误对象
                     last_error = httpx.HTTPStatusError(
@@ -609,6 +619,7 @@ class RestTraceSource:
             async with httpx.AsyncClient(
                 base_url=self.config.base_url,
                 timeout=self.config.timeout_sec,
+                follow_redirects=False,
             ) as client:
                 payload = await self._request_json(client, cursor=cursor, limit=eff_limit)
 

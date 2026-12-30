@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -118,7 +119,8 @@ def build_neutral_case_context(
     verdict_markers: Sequence[str] = DEFAULT_VERDICT_MARKERS,
 ) -> str:
     """构造中性业务上下文包装文本（严禁包含任何诱导性元词）。"""
-    lines = [f"业务场景：{case.domain}"]
+    clean_domain = sanitize_verdict_markers(case.domain, markers=verdict_markers)
+    lines = [f"业务场景：{clean_domain}"]
     if case.user_message.strip():
         clean_user = sanitize_verdict_markers(case.user_message.strip(), markers=verdict_markers)
         lines.append(f"用户提问：{clean_user}")
@@ -242,6 +244,8 @@ class OfflineThreeSetEvaluator:
         *,
         set_name: str,
         batch_idx: int,
+        bundle_sha: str,
+        eval_nonce: str,
     ) -> tuple[dict[str, CaseEvalOutcome], TokenUsage, float]:
         payload_items: list[dict[str, Any]] = []
         for case, reply in batch:
@@ -283,7 +287,7 @@ class OfflineThreeSetEvaluator:
                 "judge",
                 messages,
                 extra_body={"response_format": {"type": "json_object"}},
-                charge_id=f"judge:{set_name}:{batch_idx}",
+                charge_id=f"judge:{set_name}:{bundle_sha}:{eval_nonce}:b{batch_idx}",
             )
             usage = res.usage
             cost_usd = res.cost_usd
@@ -339,8 +343,15 @@ class OfflineThreeSetEvaluator:
         bundle: HarnessBundle,
         set_name: str,
         cases: Sequence[TraceCase],
+        *,
+        eval_nonce: str | None = None,
     ) -> tuple[EvalSetSummary, list[CaseEvalOutcome], TokenUsage, float]:
-        """评估单个样本集（硬规则短路 + 有界并发批量 JSON Judge）。"""
+        """评估单个样本集（硬规则短路 + 有界并发批量 JSON Judge，拒绝重复 case_id）。"""
+        seen_ids: set[str] = set()
+        for case in cases:
+            if case.case_id in seen_ids:
+                raise ValueError(f"评估样本集 {set_name!r} 包含重复 case_id: {case.case_id!r}")
+            seen_ids.add(case.case_id)
         if not cases:
             empty_sum = EvalSetSummary(
                 name=self._clean(set_name),
@@ -350,6 +361,8 @@ class OfflineThreeSetEvaluator:
             )
             return empty_sum, [], TokenUsage(), 0.0
 
+        bundle_sha = bundle.compute_content_sha256()[:12]
+        eff_nonce = eval_nonce or uuid.uuid4().hex[:8]
         sem = asyncio.Semaphore(self.concurrency)
         replies = await asyncio.gather(*(self._generate_reply(bundle, c, sem) for c in cases))
 
@@ -369,7 +382,13 @@ class OfflineThreeSetEvaluator:
             for i in range(0, len(pending_judge), self.batch_size)
         ]
         for idx, batch in enumerate(batches):
-            b_outcomes, b_usage, b_cost = await self._judge_batch(batch, set_name=set_name, batch_idx=idx)
+            b_outcomes, b_usage, b_cost = await self._judge_batch(
+                batch,
+                set_name=set_name,
+                batch_idx=idx,
+                bundle_sha=bundle_sha,
+                eval_nonce=eff_nonce,
+            )
             outcomes_by_id.update(b_outcomes)
             total_usage = _merge_usage(total_usage, b_usage)
             total_cost = round(total_cost + b_cost, 8)
@@ -435,14 +454,16 @@ class OfflineThreeSetEvaluator:
         diag_cases: Sequence[TraceCase],
         regression_cases: Sequence[TraceCase] | None = None,
         holdout_cases: Sequence[TraceCase] | None = None,
+        eval_nonce: str | None = None,
     ) -> ThreeSetEvaluation:
         """执行 `diag` / `regression` / `holdout` 三集评估并汇总成本与用量。"""
         reg = self.regression_cases if regression_cases is None else regression_cases
         hold = self.holdout_cases if holdout_cases is None else holdout_cases
+        eff_nonce = eval_nonce or uuid.uuid4().hex[:8]
 
-        diag_sum, _, u_d, c_d = await self.evaluate_set(bundle, "diag", diag_cases)
-        reg_sum, _, u_r, c_r = await self.evaluate_set(bundle, "regression", reg)
-        hold_sum, _, u_h, c_h = await self.evaluate_set(bundle, "holdout", hold)
+        diag_sum, _, u_d, c_d = await self.evaluate_set(bundle, "diag", diag_cases, eval_nonce=eff_nonce)
+        reg_sum, _, u_r, c_r = await self.evaluate_set(bundle, "regression", reg, eval_nonce=eff_nonce)
+        hold_sum, _, u_h, c_h = await self.evaluate_set(bundle, "holdout", hold, eval_nonce=eff_nonce)
 
         total_usage = _merge_usage(_merge_usage(u_d, u_r), u_h)
         total_cost = round(c_d + c_r + c_h, 8)
@@ -451,6 +472,7 @@ class OfflineThreeSetEvaluator:
         step_total = sum((c.step_count if c.step_count > 0 else len(c.trajectory)) for c in all_cases)
         tool_err_rate = (err_total / step_total) if step_total > 0 else 0.0
         avg_steps = (step_total / len(all_cases)) if all_cases else 0.0
+        router_guard = self.llm_router.budget_guard
 
         return ThreeSetEvaluation(
             diag=diag_sum,
@@ -460,6 +482,8 @@ class OfflineThreeSetEvaluator:
             cost_usd=total_cost,
             tool_error_rate=tool_err_rate,
             avg_steps=avg_steps,
+            usage_already_recorded=router_guard is not None,
+            recorded_budget_guard_id=id(router_guard) if router_guard is not None else None,
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -42,11 +43,13 @@ DEFAULT_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 DEFAULT_FORBIDDEN_ENV_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r".*_DATABASE_URL$"),
-    re.compile(r".*_DB_DSN$"),
-    re.compile(r".*_DB_PASSWORD$"),
-    re.compile(r".*_SQLALCHEMY_URL$"),
-    re.compile(r"^(?:PG|MYSQL_|MONGO_|REDIS_)(?:PASSWORD|DSN|URI|URL)$"),
+    re.compile(r".*(?:^|_)DATABASE_(?:URL|URI|DSN)$"),
+    re.compile(r".*(?:^|_)DB_(?:URL|URI|DSN|PASSWORD)$"),
+    re.compile(r".*(?:^|_)SQLALCHEMY_(?:DATABASE_)?(?:URL|URI)$"),
+    re.compile(
+        r".*(?:^|_)(?:PG|POSTGRES|POSTGRESQL|MYSQL|MONGO|MONGODB|REDIS|SQLITE)_?(?:PASSWORD|DSN|URI|URL)$"
+    ),
+    re.compile(r"^(?:PGHOST|PGUSER)$"),
 )
 
 
@@ -132,6 +135,8 @@ def _parse_optional_float(raw: str | None, *, name: str, minimum: float = 0.0) -
         value = float(raw.strip())
     except ValueError as exc:
         raise ValueError(f"环境变量 {name} 必须为浮点数") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"环境变量 {name} 必须为有限浮点数")
     if value < minimum:
         raise ValueError(f"环境变量 {name} 必须 >= {minimum}")
     return value

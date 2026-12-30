@@ -217,8 +217,18 @@ class RestStageReporter:
         async def _send(client: httpx.AsyncClient) -> None:
             req = client.build_request("POST", endpoint, content=body, headers=headers)
             assert_same_origin(self._base_origin, req.url)
-            resp = await client.send(req, stream=True)
+            resp = await client.send(req, stream=True, follow_redirects=False)
             try:
+                assert_same_origin(self._base_origin, resp.url)
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("location")
+                    if location:
+                        assert_same_origin(self._base_origin, resp.url.join(location))
+                    raise httpx.HTTPStatusError(
+                        f"REST stage reporter redirect rejected (HTTP {resp.status_code})",
+                        request=httpx.Request(req.method, req.url),
+                        response=httpx.Response(resp.status_code),
+                    )
                 if resp.status_code >= 400:
                     raise httpx.HTTPStatusError(
                         f"REST stage reporter returned HTTP {resp.status_code}",
@@ -238,7 +248,11 @@ class RestStageReporter:
         if self._client is not None:
             await _send(self._client)
             return
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_sec) as client:
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=self.timeout_sec,
+            follow_redirects=False,
+        ) as client:
             await _send(client)
 
 
@@ -330,6 +344,7 @@ class EvolveWorker:
                 }
             except Exception as exc:
                 snap = budget.snapshot()
+                is_conflict = isinstance(exc, EvolveStateConflictError)
                 await self._emit(
                     events,
                     EvolveStageEvent(
@@ -352,6 +367,7 @@ class EvolveWorker:
                     result=None,
                     error_message=f"review_feedback_sync failed: {exc}",
                     budget_exceeded=False,
+                    state_conflict=is_conflict,
                     events=tuple(events),
                 )
 

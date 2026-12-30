@@ -136,6 +136,25 @@ class _StreamAttemptError(Exception):
         self.partial_usage = partial_usage
 
 
+class TimeoutWithPartialUsage(httpx.TimeoutException):
+    """流式超时异常子类（保留断流前累计的局部 Token 用量，供路由器降档累加记账）。"""
+
+    def __init__(self, original: httpx.TimeoutException, partial_usage: TokenUsage) -> None:
+        super().__init__(str(original))
+        self.partial_usage = partial_usage
+
+
+def _merge_partial_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=a.prompt_tokens + b.prompt_tokens,
+        completion_tokens=a.completion_tokens + b.completion_tokens,
+        total_tokens=(a.total_tokens or a.prompt_tokens + a.completion_tokens)
+        + (b.total_tokens or b.prompt_tokens + b.completion_tokens),
+        cached_tokens=a.cached_tokens + b.cached_tokens,
+        reasoning_tokens=a.reasoning_tokens + b.reasoning_tokens,
+    )
+
+
 @runtime_checkable
 class EvolveLlmClient(Protocol):
     """演进引擎通用异步 LLM 客户端协议（`OpenAiCompatEvolveClient` 与路由器适配器均满足）。"""
@@ -513,6 +532,7 @@ class OpenAiCompatEvolveClient:
         async def _execute(client: httpx.AsyncClient) -> OpenAiCompatResponse:
             nonlocal current_effort, downgraded
             attempt_idx = 0
+            pending_partial = TokenUsage()
             while True:
                 if eff_guard is not None:
                     eff_guard.assert_within_budget()
@@ -541,12 +561,20 @@ class OpenAiCompatEvolveClient:
                             calls=1,
                             charge_id=self._attempt_charge_id(charge_id, attempt_idx),
                         )
+                    else:
+                        pending_partial = _merge_partial_usage(pending_partial, attempt_err.partial_usage)
                     next_effort = self._next_downgrade_effort(current_effort) if not downgraded else None
                     if next_effort is not None:
                         current_effort = next_effort
                         downgraded = True
                         attempt_idx += 1
                         continue
+                    if eff_guard is None and (
+                        pending_partial.prompt_tokens > 0
+                        or pending_partial.completion_tokens > 0
+                        or pending_partial.total_tokens > 0
+                    ):
+                        raise TimeoutWithPartialUsage(attempt_err.original, pending_partial) from None
                     raise attempt_err.original from None
 
                 if status_504 == 504:

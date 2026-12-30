@@ -1,0 +1,111 @@
+"""严格单成员 gzip 流式解压包装器（供 CheckpointArchiver 防尾随 NUL 与多成员拼接）。"""
+
+from __future__ import annotations
+
+import io
+import zlib
+from collections.abc import Callable
+from typing import Any, BinaryIO
+
+
+class StrictSingleGzipStream(io.RawIOBase):
+    """基于 `zlib.decompressobj` 的严格单成员 gzip 解压器（拒绝截断、尾随数据与拼接成员）。"""
+
+    def __init__(
+        self,
+        inner: BinaryIO,
+        *,
+        max_bytes: int,
+        error_factory: Callable[[str], Exception],
+    ) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._error_factory = error_factory
+        self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self._buf = bytearray()
+        self._total_out = 0
+        self._last_nonzero_end = 0
+        self._eof = False
+
+    @property
+    def total_out(self) -> int:
+        """返回已解压输出的累计字节数。"""
+        return self._total_out
+
+    @property
+    def last_nonzero_end(self) -> int:
+        """返回已解压输出中最后一个非零字节的末尾偏移（开区间）。"""
+        return self._last_nonzero_end
+
+    def readable(self) -> bool:
+        return True
+
+    def _feed_until(self, target_len: int) -> None:
+        while not self._eof and len(self._buf) < target_len:
+            remaining_cap = self._max_bytes - self._total_out
+            if remaining_cap <= 0 and not self._decomp.unconsumed_tail:
+                probe = self._inner.read(1)
+                if probe:
+                    extra = self._decomp.decompress(probe, max_length=1)
+                    if extra or not self._decomp.eof:
+                        raise self._error_factory(
+                            f"归档解压流总字节数超过上限 ({self._max_bytes})，疑似压缩炸弹。"
+                        )
+                if not self._decomp.eof:
+                    raise self._error_factory("gzip 归档流截断或缺少合法 trailer。")
+                self._finalize_eof()
+                return
+            src = self._decomp.unconsumed_tail or self._inner.read(32768)
+            if not src:
+                if not self._decomp.eof:
+                    raise self._error_factory("gzip 归档流截断或缺少合法 trailer。")
+                self._finalize_eof()
+                return
+            out = self._decomp.decompress(src, max_length=remaining_cap + 1)
+            prev_out = self._total_out
+            self._total_out += len(out)
+            if self._total_out > self._max_bytes:
+                raise self._error_factory(
+                    f"归档解压流总字节数超过上限 ({self._max_bytes})，疑似压缩炸弹。"
+                )
+            if out:
+                stripped = out.rstrip(b"\x00")
+                if stripped:
+                    self._last_nonzero_end = prev_out + len(stripped)
+                self._buf.extend(out)
+            if self._decomp.eof:
+                self._finalize_eof()
+                return
+
+    def _finalize_eof(self) -> None:
+        self._eof = True
+        if self._decomp.unused_data:
+            raise self._error_factory("归档存在尾随数据或拼接多成员 gzip，已拒绝。")
+        trailing = self._inner.read(1)
+        if trailing:
+            raise self._error_factory("归档存在尾随数据或拼接多成员 gzip，已拒绝。")
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        want = 65536 if (size is None or size < 0) else size
+        if len(self._buf) < want and not self._eof:
+            self._feed_until(want)
+        if not self._buf:
+            return b""
+        if size is None or size < 0:
+            data = bytes(self._buf)
+            self._buf.clear()
+            return data
+        data = bytes(self._buf[:size])
+        del self._buf[:size]
+        return data
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+__all__ = ["StrictSingleGzipStream"]
