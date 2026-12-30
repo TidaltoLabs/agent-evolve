@@ -10,11 +10,11 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import yaml
 from tidaltolabs.agent_core.checkpoint import (
@@ -170,8 +170,192 @@ class CheckpointCommitResult:
     patch_check_ok: bool | None = None
 
 
+@runtime_checkable
+class EpochStatePort(Protocol):
+    """世代元数据持久化窄端口（剥离 `.epoch_state.json` 硬绑定，兼容同步/异步）。"""
+
+    def load_state(self) -> EpochState | None | Awaitable[EpochState | None]: ...
+
+    def save_state(self, state: EpochState) -> None | Awaitable[None]: ...
+
+
+@runtime_checkable
+class EpochWorkspacePort(Protocol):
+    """存储无关的世代工作空间窄端口（兼容 Git 沙箱与纯内存工作空间）。"""
+
+    def load_state(self) -> EpochState | None | Awaitable[EpochState | None]: ...
+
+    def sync_epoch(
+        self,
+        *,
+        app_version: str,
+        app_base_commit: str,
+        surface_files: Mapping[str, str],
+        extra_manifest: Mapping[str, Any] | None = None,
+    ) -> EpochResetResult | Awaitable[EpochResetResult]: ...
+
+    def commit_checkpoint(
+        self,
+        *,
+        checkpoint_id: str,
+        surface_files: Mapping[str, str],
+        summary: str = "",
+        extra_manifest: Mapping[str, Any] | None = None,
+        patch_content: str | None = None,
+        patch_filename: str = "suggested_guard.patch",
+        apply_check_repo: str | Path | None = None,
+    ) -> CheckpointCommitResult | Awaitable[CheckpointCommitResult]: ...
+
+
+class InMemoryEpochWorkspace:
+    """纯内存零磁盘世代工作空间（支持注入同步/异步 `EpochStatePort`）。"""
+
+    def __init__(
+        self,
+        runtime_key: str,
+        *,
+        tenant_scope: str = "global",
+        state_store: EpochStatePort | None = None,
+    ) -> None:
+        self.runtime_key = validate_runtime_key(runtime_key)
+        self.tenant_scope = validate_tenant_scope(tenant_scope)
+        self._state_store = state_store
+        self._state: EpochState | None = None
+        self._surface_files: dict[str, str] = {}
+        self._commits: list[tuple[str, dict[str, str], str]] = []
+        self._tags: dict[str, str] = {}
+
+    async def load_state(self) -> EpochState | None:
+        """读取世代状态（优先读取外部 `state_store`，无则返回内存状态）。"""
+        if self._state_store is not None:
+            from tidaltolabs.agent_evolve._async_utils import maybe_await
+
+            loaded = await maybe_await(self._state_store.load_state())
+            if loaded is not None:
+                self._state = loaded
+            return loaded
+        return self._state
+
+    async def sync_epoch(
+        self,
+        *,
+        app_version: str,
+        app_base_commit: str,
+        surface_files: Mapping[str, str],
+        extra_manifest: Mapping[str, Any] | None = None,
+    ) -> EpochResetResult:
+        """同步并锚定内存世代（版本或提交变化时重置内存提交历史）。"""
+        _ = extra_manifest
+        clean_version = app_version.strip()
+        clean_commit = app_base_commit.strip()
+        if not clean_version:
+            raise ValueError("app_version 不能为空")
+        if not clean_commit:
+            raise ValueError("app_base_commit 不能为空")
+        existing = await self.load_state()
+        if (
+            existing is not None
+            and existing.app_version == clean_version
+            and existing.app_base_commit == clean_commit
+        ):
+            return EpochResetResult(
+                state=existing,
+                reset_performed=False,
+                archived_path=None,
+                previous_epoch_id=existing.epoch_id,
+                commit_count=max(1, len(self._commits)),
+            )
+        previous_epoch_id = existing.epoch_id if existing is not None else None
+        epoch_id = _sanitize_epoch_label(clean_version, clean_commit)
+        self._surface_files = dict(sorted(surface_files.items()))
+        initial_commit = hashlib.sha256(
+            json.dumps(
+                {
+                    "runtime_key": self.runtime_key,
+                    "epoch_id": epoch_id,
+                    "surface": self._surface_files,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        self._commits = [(initial_commit, dict(self._surface_files), f"init:{epoch_id}")]
+        self._tags = {}
+        state = EpochState(
+            runtime_key=self.runtime_key,
+            tenant_scope=self.tenant_scope,
+            epoch_id=epoch_id,
+            app_version=clean_version,
+            app_base_commit=clean_commit,
+            initial_commit=initial_commit,
+            created_at=_utc_now_iso(),
+        )
+        self._state = state
+        if self._state_store is not None:
+            from tidaltolabs.agent_evolve._async_utils import maybe_await
+
+            await maybe_await(self._state_store.save_state(state))
+        return EpochResetResult(
+            state=state,
+            reset_performed=True,
+            archived_path=None,
+            previous_epoch_id=previous_epoch_id,
+            commit_count=1,
+        )
+
+    async def commit_checkpoint(
+        self,
+        *,
+        checkpoint_id: str,
+        surface_files: Mapping[str, str],
+        summary: str = "",
+        extra_manifest: Mapping[str, Any] | None = None,
+        patch_content: str | None = None,
+        patch_filename: str = "suggested_guard.patch",
+        apply_check_repo: str | Path | None = None,
+    ) -> CheckpointCommitResult:
+        """在内存中记录候选 Checkpoint 提交、Tag 与简化 diff。"""
+        _ = (extra_manifest, patch_filename, apply_check_repo)
+        clean_id = validate_checkpoint_id(checkpoint_id)
+        state = await self.load_state()
+        if state is None:
+            raise RuntimeError("工作空间尚未初始化世代，请先调用 sync_epoch()")
+        if patch_content is not None and not _is_patch_safe(patch_content):
+            raise ValueError("提供的 .patch 包含禁止的符号链接或二进制内容")
+        base_surface = self._commits[0][1] if self._commits else {}
+        next_surface = dict(sorted(surface_files.items()))
+        commit_sha = hashlib.sha256(
+            json.dumps(
+                {"ckpt": clean_id, "surface": next_surface, "summary": summary},
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        self._surface_files = next_surface
+        self._commits.append((commit_sha, dict(next_surface), summary))
+        tag_name = f"ckpt/{clean_id}"
+        self._tags[tag_name] = commit_sha
+        diff_lines: list[str] = []
+        for path_key in sorted(set(base_surface) | set(next_surface)):
+            old_val = base_surface.get(path_key, "")
+            new_val = next_surface.get(path_key, "")
+            if old_val != new_val:
+                diff_lines.append(f"--- a/{path_key}\n+++ b/{path_key}")
+        return CheckpointCommitResult(
+            checkpoint_id=clean_id,
+            commit_sha=commit_sha,
+            tag_name=tag_name,
+            diff_text="\n".join(diff_lines),
+            patch_path=None,
+            patch_check_ok=None,
+        )
+
+
 class EpochGitWorkspace:
     """独立进化工作 Git：锚定发版版本与基线提交，换代自动归档旧代并归零为 0 历史初始提交。
+
+    定位说明：当注入外部 `state_store`（`EpochStatePort`）时，本类退化为单轮临时 Git 沙箱，
+    不再将 `.epoch_state.json` 作为持久事实来源；跨代元数据由 `state_store` 独占托管。
 
     目录拓扑（严格隔离 `epoch_git/`、`archives/` 与独立持久的 `persistent/`）：
     - `<root>/epoch_git/<runtime_key>/`：当前世代工作 Git（仅含 `surface/`、`manifest.yaml` 与可选 `patches/`）
@@ -187,12 +371,14 @@ class EpochGitWorkspace:
         tenant_scope: str = "global",
         git_user_name: str = _DEFAULT_GIT_USER_NAME,
         git_user_email: str = _DEFAULT_GIT_USER_EMAIL,
+        state_store: EpochStatePort | None = None,
     ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.runtime_key = validate_runtime_key(runtime_key)
         self.tenant_scope = validate_tenant_scope(tenant_scope)
         self.git_user_name = git_user_name.strip() or _DEFAULT_GIT_USER_NAME
         self.git_user_email = git_user_email.strip() or _DEFAULT_GIT_USER_EMAIL
+        self._state_store = state_store
         # global 保持既有路径布局兼容；非 global 隔离于 tenants/<tenant_scope>/ 子树防碰撞
         self.scope_root = (
             self.root_dir
@@ -222,6 +408,15 @@ class EpochGitWorkspace:
 
     def load_state(self) -> EpochState | None:
         """读取当前工作 Git 的世代状态；未初始化时返回 None。"""
+        if self._state_store is not None:
+            import inspect
+
+            res = self._state_store.load_state()
+            if inspect.isawaitable(res):
+                raise RuntimeError(
+                    "EpochGitWorkspace 为同步沙箱，仅支持同步 EpochStatePort；异步状态存储请使用 InMemoryEpochWorkspace"
+                )
+            return res
         if not self._state_file.is_file():
             return None
         try:
@@ -453,10 +648,19 @@ class EpochGitWorkspace:
             initial_commit=initial_commit,
             created_at=_utc_now_iso(),
         )
-        self._state_file.write_text(
-            json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2),
-            encoding="utf-8",
-        )
+        if self._state_store is not None:
+            import inspect
+
+            save_res = self._state_store.save_state(state)
+            if inspect.isawaitable(save_res):
+                raise RuntimeError(
+                    "EpochGitWorkspace 为同步沙箱，仅支持同步 EpochStatePort；异步状态存储请使用 InMemoryEpochWorkspace"
+                )
+        else:
+            self._state_file.write_text(
+                json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2),
+                encoding="utf-8",
+            )
         return EpochResetResult(
             state=state,
             reset_performed=True,
@@ -558,4 +762,7 @@ __all__ = [
     "EpochGitWorkspace",
     "EpochResetResult",
     "EpochState",
+    "EpochStatePort",
+    "EpochWorkspacePort",
+    "InMemoryEpochWorkspace",
 ]

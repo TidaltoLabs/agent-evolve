@@ -6,12 +6,35 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
+from tidaltolabs.agent_evolve._async_utils import maybe_await
 from tidaltolabs.agent_evolve.target import TraceCase
+
+
+@runtime_checkable
+class TracePoolPort(Protocol):
+    """存储无关的 Trace 样本池窄端口（同时兼容同步与异步实现）。"""
+
+    def load(self) -> list[TraceCase] | Awaitable[list[TraceCase]]: ...
+
+    def add_cases(self, cases: Sequence[TraceCase]) -> list[TraceCase] | Awaitable[list[TraceCase]]: ...
+
+
+@runtime_checkable
+class TraceSourcePort(Protocol):
+    """只读 Trace 拉取源窄端口（`RestTraceSource` 天然满足）。"""
+
+    async def fetch_all(
+        self,
+        *,
+        cursor: str | None = None,
+        max_cases: int | None = None,
+        persist_cursor: bool = True,
+    ) -> list[TraceCase]: ...
 
 # macOS 系统顶层软链白名单（/var -> /private/var、/tmp -> /private/tmp、/etc -> /private/etc）
 _SYSTEM_SYMLINK_DIRS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
@@ -241,33 +264,37 @@ class CollectionDecision:
 
 
 async def _invoke_source_fetch(
-    source: Any,
+    source: TraceSourcePort | Any,
     *,
     cursor: str | None,
     max_cases: int | None,
     persist_cursor: bool,
 ) -> list[TraceCase]:
-    """兼容 `RestTraceSource.fetch_all(...)` 与通用 `source.fetch(...)` 接口。"""
+    """兼容 `RestTraceSource.fetch_all(...)` 与通用 `source.fetch(...)` 接口（支持同步/异步）。"""
     if hasattr(source, "fetch_all") and callable(source.fetch_all):
-        res = await source.fetch_all(
-            cursor=cursor,
-            max_cases=max_cases,
-            persist_cursor=persist_cursor,
+        res = await maybe_await(
+            source.fetch_all(
+                cursor=cursor,
+                max_cases=max_cases,
+                persist_cursor=persist_cursor,
+            )
         )
         return list(res)
     if hasattr(source, "fetch") and callable(source.fetch):
-        res = await source.fetch(
-            cursor=cursor,
-            max_cases=max_cases,
-            persist_cursor=persist_cursor,
+        res = await maybe_await(
+            source.fetch(
+                cursor=cursor,
+                max_cases=max_cases,
+                persist_cursor=persist_cursor,
+            )
         )
         return list(res)
-    raise TypeError("source 必须实现异步 fetch_all(...) 或 fetch(...) 方法")
+    raise TypeError("source 必须实现 fetch_all(...) 或 fetch(...) 方法")
 
 
 async def collect_with_backfill(
-    source: Any,
-    pool_store: TracePoolStore,
+    source: TraceSourcePort | Any,
+    pool_store: TracePoolPort,
     *,
     min_new_cases: int = 1,
     min_pool_size: int = 0,
@@ -286,7 +313,7 @@ async def collect_with_backfill(
     if backfill_max_cases is not None:
         _validate_positive_int(backfill_max_cases, name="backfill_max_cases")
 
-    existing = pool_store.load()
+    existing = await maybe_await(pool_store.load())
     existing_ids = {c.case_id for c in existing}
 
     incremental = await _invoke_source_fetch(
@@ -296,7 +323,7 @@ async def collect_with_backfill(
         persist_cursor=persist_cursor,
     )
     inc_new_ids = {c.case_id for c in incremental} - existing_ids
-    pool_cases = pool_store.add_cases(incremental)
+    pool_cases = await maybe_await(pool_store.add_cases(incremental))
     pool_after_inc_ids = {c.case_id for c in pool_cases}
 
     backfilled: list[TraceCase] = []
@@ -316,7 +343,7 @@ async def collect_with_backfill(
             persist_cursor=False,
         )
         backfilled_count = len({c.case_id for c in backfilled} - pool_after_inc_ids)
-        pool_cases = pool_store.add_cases(backfilled)
+        pool_cases = await maybe_await(pool_store.add_cases(backfilled))
 
     combined_fetched = tuple([*incremental, *backfilled])
     total_new_count = len({c.case_id for c in combined_fetched} - existing_ids)
@@ -341,7 +368,9 @@ async def collect_with_backfill(
 __all__ = [
     "CollectionDecision",
     "ThreeSetSplitResult",
+    "TracePoolPort",
     "TracePoolStore",
+    "TraceSourcePort",
     "collect_with_backfill",
     "split_three_sets",
 ]

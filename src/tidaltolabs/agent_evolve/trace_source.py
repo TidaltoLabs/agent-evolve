@@ -20,6 +20,7 @@ import httpx
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
 from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS, LeakageError, LeakageFinding, LeakageTripwire
 
+from tidaltolabs.agent_evolve._async_utils import maybe_await
 from tidaltolabs.agent_evolve.target import TraceCase, validate_tenant_scope
 
 AuthMode = Literal["bearer", "hmac"]
@@ -319,11 +320,22 @@ def _scan_forbidden_keys(
 
 @runtime_checkable
 class TraceCursorStore(Protocol):
-    """游标断点续拉持久化窄端口。"""
+    """游标断点续拉持久化窄端口（同时兼容同步与异步实现）。"""
 
-    def load_cursor(self, runtime_key: str, *, tenant_scope: str = "global") -> str | None: ...
+    def load_cursor(
+        self,
+        runtime_key: str,
+        *,
+        tenant_scope: str = "global",
+    ) -> str | None | Awaitable[str | None]: ...
 
-    def save_cursor(self, runtime_key: str, cursor: str | None, *, tenant_scope: str = "global") -> None: ...
+    def save_cursor(
+        self,
+        runtime_key: str,
+        cursor: str | None,
+        *,
+        tenant_scope: str = "global",
+    ) -> None | Awaitable[None]: ...
 
 
 class FileTraceCursorStore:
@@ -627,9 +639,11 @@ class RestTraceSource:
         """按游标分页拉取全部可用 Trace（支持断点续拉与单次上限控制）。"""
         current_cursor = cursor
         if current_cursor is None and self._cursor_store is not None:
-            current_cursor = self._cursor_store.load_cursor(
-                self.config.runtime_key,
-                tenant_scope=self.config.tenant_scope,
+            current_cursor = await maybe_await(
+                self._cursor_store.load_cursor(
+                    self.config.runtime_key,
+                    tenant_scope=self.config.tenant_scope,
+                )
             )
 
         collected: list[TraceCase] = []
@@ -647,10 +661,12 @@ class RestTraceSource:
                 seen_cursors.add(page.next_cursor)
             current_cursor = page.next_cursor
             if persist_cursor and self._cursor_store is not None and current_cursor is not None:
-                self._cursor_store.save_cursor(
-                    self.config.runtime_key,
-                    current_cursor,
-                    tenant_scope=self.config.tenant_scope,
+                await maybe_await(
+                    self._cursor_store.save_cursor(
+                        self.config.runtime_key,
+                        current_cursor,
+                        tenant_scope=self.config.tenant_scope,
+                    )
                 )
             if not page.has_more or not current_cursor:
                 break

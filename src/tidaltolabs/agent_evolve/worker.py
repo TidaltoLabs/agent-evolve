@@ -21,7 +21,7 @@ from tidaltolabs.agent_evolve._summary_helpers import (
     build_unified_eval_summary,
     resolve_overfit_suspected,
 )
-from tidaltolabs.agent_evolve.control_plane import RestCheckpointPublisher, RestReviewFeedbackSyncer
+from tidaltolabs.agent_evolve.control_plane import CheckpointPublisher, ReviewFeedbackSyncer
 from tidaltolabs.agent_evolve.engine import EvolveEngine, EvolveResult
 from tidaltolabs.agent_evolve.epoch_git import EpochGitWorkspace
 from tidaltolabs.agent_evolve.target import TraceCase, compute_dataset_sha256, validate_tenant_scope
@@ -254,8 +254,8 @@ class EvolveWorker:
         reporter: StageReporter | None = None,
         tenant_scope: str | None = None,
         base_checkpoint_id: str | None = None,
-        checkpoint_publisher: RestCheckpointPublisher | None = None,
-        review_feedback_syncer: RestReviewFeedbackSyncer | None = None,
+        checkpoint_publisher: CheckpointPublisher | None = None,
+        review_feedback_syncer: ReviewFeedbackSyncer | None = None,
     ) -> None:
         self.engine = engine
         self._reporter = reporter
@@ -446,22 +446,25 @@ class EvolveWorker:
         if result.decision == "PROMOTE_CANDIDATE" and self._checkpoint_publisher is not None:
             assert result.checkpoint_id is not None
             try:
-                reg_resp = await self._checkpoint_publisher.register_checkpoint(
-                    runtime_key=runtime_key,
-                    checkpoint_id=result.checkpoint_id,
-                    tenant_scope=eff_scope,
-                    app_version=app_version,
-                    app_base_commit=app_base_commit,
-                    parent_id=eff_base_ckpt,
-                    evolve_run_id=evolve_run_id,
-                    bundle=eff_bundle,
-                    eval_summary=eval_summary,
-                    archive_path=(
-                        result.archive_result.archive_path if result.archive_result is not None else None
-                    ),
-                    archive_sha256=archive_sha256,
-                    status="eval_passed",
-                )
+                reg_kwargs: dict[str, Any] = {
+                    "runtime_key": runtime_key,
+                    "checkpoint_id": result.checkpoint_id,
+                    "tenant_scope": eff_scope,
+                    "app_version": app_version,
+                    "app_base_commit": app_base_commit,
+                    "parent_id": eff_base_ckpt,
+                    "evolve_run_id": evolve_run_id,
+                    "bundle": eff_bundle,
+                    "eval_summary": eval_summary,
+                    "archive_sha256": archive_sha256,
+                    "status": "eval_passed",
+                }
+                arch_path = result.archive_result.archive_path if result.archive_result is not None else None
+                if arch_path is not None:
+                    reg_kwargs["archive_path"] = arch_path
+                elif result.archive_bytes is not None:
+                    reg_kwargs["archive_bytes"] = result.archive_bytes
+                reg_resp = await self._checkpoint_publisher.register_checkpoint(**reg_kwargs)
             except Exception as exc:
                 snap = result.budget_snapshot
                 await self._emit(

@@ -7,10 +7,10 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
-from tidaltolabs.agent_llm import EvolveBudgetGuard, TokenUsage
+from tidaltolabs.agent_llm import ChatOptions, EvolveBudgetGuard, TokenUsage, coerce_llm_message
 
 from tidaltolabs.agent_evolve.trace_source import (
     assert_same_origin,
@@ -136,6 +136,81 @@ class _StreamAttemptError(Exception):
         self.partial_usage = partial_usage
 
 
+@runtime_checkable
+class EvolveLlmClient(Protocol):
+    """演进引擎通用异步 LLM 客户端协议（`OpenAiCompatEvolveClient` 与路由器适配器均满足）。"""
+
+    async def complete(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        charge_id: str | None = None,
+        cost_usd: float | None = None,
+        budget_guard: EvolveBudgetGuard | None = None,
+    ) -> OpenAiCompatResponse: ...
+
+
+class AgentLlmRouterEvolveAdapter:
+    """将 `tidaltolabs.agent_llm.LlmRouter` 鸭子适配为 `EvolveLlmClient`（不硬绑非 OpenAI 供应商）。"""
+
+    def __init__(
+        self,
+        router: Any,
+        *,
+        slot: str = "chat.main",
+        budget_guard: EvolveBudgetGuard | None = None,
+    ) -> None:
+        self._router = router
+        self.slot = slot
+        self._budget_guard = budget_guard
+
+    async def complete(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        charge_id: str | None = None,
+        cost_usd: float | None = None,
+        budget_guard: EvolveBudgetGuard | None = None,
+    ) -> OpenAiCompatResponse:
+        """通过 `LlmRouter.chat(slot).complete(...)` 执行调用并转换为 `OpenAiCompatResponse`。"""
+        eff_guard = budget_guard if budget_guard is not None else self._budget_guard
+        if eff_guard is not None:
+            eff_guard.assert_within_budget()
+
+        extra_params = dict(extra_body) if extra_body is not None else {}
+        response_format = extra_params.pop("response_format", None)
+        options = ChatOptions(
+            reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format if isinstance(response_format, dict) else None,
+            extra_params=extra_params,
+        )
+        llm_messages = [coerce_llm_message(dict(m)) for m in messages]
+        routed_client = self._router.chat(self.slot)
+        resp = await routed_client.complete(llm_messages, options=options)
+        usage = resp.usage if isinstance(resp.usage, TokenUsage) else TokenUsage()
+        if eff_guard is not None:
+            eff_guard.record(usage, cost_usd=cost_usd, calls=1, charge_id=charge_id)
+        return OpenAiCompatResponse(
+            content=str(resp.content or ""),
+            usage=usage,
+            reasoning_content=str(getattr(resp, "thinking", "") or ""),
+            finish_reason=str(resp.finish_reason) if getattr(resp, "finish_reason", None) else None,
+            reasoning_effort_used=reasoning_effort,
+            downgraded=False,
+            model=str(resp.model) if getattr(resp, "model", None) else None,
+        )
+
+
 class OpenAiCompatEvolveClient:
     """面向离线演进引擎的 OpenAI 兼容流式客户端。
 
@@ -210,13 +285,17 @@ class OpenAiCompatEvolveClient:
         temperature: float | None,
         max_tokens: int | None,
         extra_body: Mapping[str, Any] | None,
+        include_stream_options: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = dict(extra_body) if extra_body is not None else {}
         payload["model"] = self.config.model
         payload["messages"] = [dict(m) for m in messages]
-        # 强制开启流式与 usage 回传，禁止 extra_body 覆盖关闭
+        # 默认强制开启流式与 usage 回传，禁止 extra_body 覆盖关闭；HTTP 400 剥离重试时允许省略 stream_options
         payload["stream"] = True
-        payload["stream_options"] = {"include_usage": True}
+        if include_stream_options:
+            payload["stream_options"] = {"include_usage": True}
+        else:
+            payload.pop("stream_options", None)
         if temperature is not None:
             payload["temperature"] = temperature
         if max_tokens is not None:
@@ -423,6 +502,7 @@ class OpenAiCompatEvolveClient:
         charge_id: str | None = None,
         cost_usd: float | None = None,
         budget_guard: EvolveBudgetGuard | None = None,
+        include_stream_options: bool = True,
     ) -> OpenAiCompatResponse:
         """执行流式补全（含预算预检、单次 `504`/超时降档与 `charge_id` 幂等记账）。"""
         eff_guard = budget_guard if budget_guard is not None else self._budget_guard
@@ -442,6 +522,7 @@ class OpenAiCompatEvolveClient:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     extra_body=extra_body,
+                    include_stream_options=include_stream_options,
                 )
                 try:
                     (
@@ -510,6 +591,8 @@ class OpenAiCompatEvolveClient:
 
 
 __all__ = [
+    "AgentLlmRouterEvolveAdapter",
+    "EvolveLlmClient",
     "OpenAiCompatConfig",
     "OpenAiCompatEvolveClient",
     "OpenAiCompatResponse",

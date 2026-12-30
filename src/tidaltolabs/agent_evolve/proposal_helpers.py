@@ -16,13 +16,71 @@ from typing import Any
 from tidaltolabs.agent_core.checkpoint import HarnessBundle
 
 from tidaltolabs.agent_evolve.engine import EvolveProposal, ProposalDimension
+from tidaltolabs.agent_evolve.evidence import EvidenceReader
 
 _THINK_START_RE = re.compile(r"<(/?)think(?=\s|/?>)", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"(?P<ticks>`{3,})[ \t]*(?P<lang>[A-Za-z0-9_+-]*)[ \t]*")
 _FENCE_CLOSE_LINE_RE = re.compile(r"(?m)^[ \t]*(?P<ticks>`{3,})[ \t]*(?:\r?\n|$)")
 _SCAN_TRIGGER_RE = re.compile(r"[<`{]")
+_HUGE_INT_RE = re.compile(r"-?[0-9]{4301,}")
 _JSON_DECODER = json.JSONDecoder()
+_MAX_JSON_DEPTH = 1000
 _JSON_RECURSION_ERROR_MSG = "JSON 嵌套层级过深，无法解析"
+
+
+def _check_json_depth_limit(text: str, start: int = 0, limit: int | None = None) -> None:
+    """线性检测候选 JSON 文本是否存在超深结构嵌套（兼容 Python 3.14 取消 C 递归限制后的防御）。
+
+    仅在合法嵌套上下文（`[` 后或 `:` 后的 `{`/`[`）递增深度，避免散落未闭合 `{ {` 误触发。
+    """
+    end = len(text) if limit is None else limit
+    depth = 0
+    expect_value = True
+    in_string = False
+    escaped = False
+    pos = start
+    while pos < end:
+        ch = text[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            pos += 1
+            continue
+        if ch in " \t\r\n":
+            pos += 1
+            continue
+        if ch == '"':
+            in_string = True
+            expect_value = False
+        elif ch == "[" and expect_value:
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError(_JSON_RECURSION_ERROR_MSG)
+            expect_value = True
+        elif ch == "{" and expect_value:
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError(_JSON_RECURSION_ERROR_MSG)
+            expect_value = False
+        elif ch in "]}":
+            if depth > 0:
+                depth -= 1
+            expect_value = False
+        elif ch in ":,":
+            expect_value = True
+        else:
+            expect_value = False
+        pos += 1
+
+
+def _record_poison(poisons: list[int], pos: int) -> None:
+    ins_idx = bisect_right(poisons, pos)
+    if ins_idx == 0 or poisons[ins_idx - 1] != pos:
+        poisons.insert(ins_idx, pos)
 
 
 def _find_tag_close_gt(text: str, start: int) -> int:
@@ -137,19 +195,6 @@ def strip_think_blocks(text: str, *, drop_unclosed: bool = True) -> str:
     elif not drop_unclosed and open_start is not None:
         parts.append(text[open_start:])
     return "".join(parts).strip()
-
-
-def _first_think_open_pos(text: str) -> int | None:
-    """返回文本中首个非闭合且非自闭合 `<think...>` 标签的起始偏移；不存在则返回 `None`。"""
-    scan_pos = 0
-    while True:
-        tag = _find_think_tag(text, scan_pos)
-        if tag is None:
-            return None
-        tag_start, tag_end, is_closing, is_self_closing = tag
-        if not is_closing and not is_self_closing:
-            return tag_start
-        scan_pos = tag_end
 
 
 def _is_line_leading_whitespace(text: str, pos: int) -> bool:
@@ -327,33 +372,28 @@ def _build_brace_match_map(text: str, start: int = 0) -> dict[int, int]:
     return matched
 
 
-def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
-    """尝试将整段文本解析为 JSON；非 JSON 返回 `None`，超深嵌套或合法非 `dict` 立即抛 `ValueError`。"""
+def _parse_json_dict_strict(raw: str, err_prefix: str) -> dict[str, Any] | None:
+    """严格尝试解析整段 JSON 对象；超深嵌套或合法非 `dict` 抛 `ValueError`，语法错返回 `None`。"""
+    if raw and raw[0] in ("{", "["):
+        _check_json_depth_limit(raw)
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(raw)
     except RecursionError as exc:
         raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
     except ValueError:
         return None
     if isinstance(parsed, dict):
         return parsed
-    raise ValueError(f"JSON 解析结果必须为对象（dict），实际为 {type(parsed).__name__}")
+    raise ValueError(f"{err_prefix}必须为对象（dict），实际为 {type(parsed).__name__}")
+
+
+def _try_parse_whole_json_dict(text: str) -> dict[str, Any] | None:
+    return _parse_json_dict_strict(text, "JSON 解析结果")
 
 
 def _try_parse_fence_dict(text: str, body_start: int, close_idx: int) -> dict[str, Any] | None:
-    """尝试直接解析闭合代码围栏正文；超深嵌套或合法非 `dict` 抛 `ValueError`，语法错误返回 `None`。"""
     body = text[body_start:close_idx].strip()
-    if not body:
-        return None
-    try:
-        parsed = json.loads(body)
-    except RecursionError as exc:
-        raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
-    except ValueError:
-        return None
-    if isinstance(parsed, dict):
-        return parsed
-    raise ValueError(f"代码块内 JSON 解析结果必须为对象（dict），实际为 {type(parsed).__name__}")
+    return _parse_json_dict_strict(body, "代码块内 JSON 解析结果") if body else None
 
 
 def _scan_json_dict(
@@ -479,19 +519,29 @@ def _scan_json_dict(
                 p_idx = bisect_right(poisons, hit)
                 has_poison = p_idx < len(poisons) and poisons[p_idx] < obj_end
                 if not has_poison:
+                    candidate = text[hit:obj_end]
                     try:
-                        parsed, decoded_end = _JSON_DECODER.raw_decode(text, hit)
+                        # 切片调用 scan_once，阻断 JSONDecodeError 全文 count/rfind 导致 O(n²)
+                        _check_json_depth_limit(candidate)
+                        parsed, local_end = _JSON_DECODER.scan_once(candidate, 0)  # type: ignore[attr-defined]
                     except RecursionError as exc:
                         raise ValueError(_JSON_RECURSION_ERROR_MSG) from exc
+                    except StopIteration as exc:
+                        err_pos = hit + exc.value if isinstance(exc.value, int) else hit
+                        _record_poison(poisons, err_pos if hit < err_pos < obj_end else hit)
                     except json.JSONDecodeError as exc:
-                        if hit < exc.pos < obj_end:
-                            ins_idx = bisect_right(poisons, exc.pos)
-                            if ins_idx == 0 or poisons[ins_idx - 1] != exc.pos:
-                                poisons.insert(ins_idx, exc.pos)
-                    except ValueError:
-                        pass
+                        err_pos = hit + exc.pos
+                        if hit < err_pos < obj_end:
+                            _record_poison(poisons, err_pos)
+                    except ValueError as exc:
+                        if str(exc) == _JSON_RECURSION_ERROR_MSG:
+                            raise
+                        huge_match = _HUGE_INT_RE.search(candidate)
+                        poison_pos = hit + huge_match.start() if huge_match is not None else hit
+                        if hit < poison_pos < obj_end:
+                            _record_poison(poisons, poison_pos)
                     else:
-                        if decoded_end == obj_end and isinstance(parsed, dict):
+                        if hit + local_end == obj_end and isinstance(parsed, dict):
                             return parsed, False, obj_end
             if collect_outside is not None:
                 collect_outside.append(ch)
@@ -535,7 +585,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
 @dataclass(frozen=True, kw_only=True)
 class SurgicalReplaceBlock:
-    """单条手术式文本替换指令。"""
+    """构造手术式替换指令。"""
 
     search: str
     replace: str
@@ -631,10 +681,20 @@ def apply_surgical_prompt_edits(
     )
 
 
-class SharedDiagnosisProposalGenerator(ABC):
-    """支持 `INV` / `DOM` 双维共享单轮诊断的提案生成器抽象基类。
+def _evidence_identity_key(evidence: EvidenceReader | Path) -> str:
+    """为 `EvidenceReader | Path` 生成稳定缓存键（纯内存快照使用内容摘要）。"""
+    if isinstance(evidence, Path):
+        return str(evidence.resolve())
+    backing_dir = evidence.as_dir()
+    if backing_dir is not None:
+        return str(backing_dir.resolve())
+    return f"mem:{evidence.content_sha256()}"
 
-    按 `(str(evidence_dir.resolve()), base_bundle.compute_content_sha256())` 键加 `asyncio.Lock`
+
+class SharedDiagnosisProposalGenerator(ABC):
+    """支持 `INV` / `DOM` 双维共享单轮诊断的提案生成器抽象基类（兼容 `EvidenceReader | Path`）。
+
+    按 `(evidence_identity, base_bundle.compute_content_sha256())` 键加 `asyncio.Lock`
     缓存单轮诊断结果，确保并发执行双维提案时仅发起一次诊断，并向子类透传确定性
     `diagnosis_charge_id` 供 `EvolveBudgetGuard.record(..., charge_id=...)` 防双计。
     """
@@ -644,9 +704,9 @@ class SharedDiagnosisProposalGenerator(ABC):
         self._diagnosis_cache: dict[tuple[str, str], Any] = {}
 
     @staticmethod
-    def diagnosis_charge_id(*, evidence_dir: Path, base_bundle: HarnessBundle) -> str:
-        """为当前证据树与基线 Bundle 组合生成确定性诊断计费幂等键。"""
-        ev_digest = hashlib.sha256(str(evidence_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    def diagnosis_charge_id(*, evidence_dir: EvidenceReader | Path, base_bundle: HarnessBundle) -> str:
+        """为当前证据树/快照与基线 Bundle 组合生成确定性诊断计费幂等键。"""
+        ev_digest = hashlib.sha256(_evidence_identity_key(evidence_dir).encode("utf-8")).hexdigest()[:12]
         bundle_sha = base_bundle.compute_content_sha256()[:16]
         return f"diagnosis:{bundle_sha}:{ev_digest}"
 
@@ -654,8 +714,13 @@ class SharedDiagnosisProposalGenerator(ABC):
         """清空本地缓存的单轮诊断结果。"""
         self._diagnosis_cache.clear()
 
-    async def _get_or_create_diagnosis(self, *, evidence_dir: Path, base_bundle: HarnessBundle) -> Any:
-        key = (str(evidence_dir.resolve()), base_bundle.compute_content_sha256())
+    async def _get_or_create_diagnosis(
+        self,
+        *,
+        evidence_dir: EvidenceReader | Path,
+        base_bundle: HarnessBundle,
+    ) -> Any:
+        key = (_evidence_identity_key(evidence_dir), base_bundle.compute_content_sha256())
         if key in self._diagnosis_cache:
             return self._diagnosis_cache[key]
         async with self._diagnosis_lock:
@@ -674,7 +739,7 @@ class SharedDiagnosisProposalGenerator(ABC):
     async def diagnose(
         self,
         *,
-        evidence_dir: Path,
+        evidence_dir: EvidenceReader | Path,
         base_bundle: HarnessBundle,
         charge_id: str,
     ) -> Any:
@@ -685,7 +750,7 @@ class SharedDiagnosisProposalGenerator(ABC):
         self,
         dimension: ProposalDimension,
         *,
-        evidence_dir: Path,
+        evidence_dir: EvidenceReader | Path,
         base_bundle: HarnessBundle,
         diagnosis: Any,
         validation_feedback: tuple[str, ...] = (),
@@ -697,7 +762,7 @@ class SharedDiagnosisProposalGenerator(ABC):
         self,
         dimension: ProposalDimension,
         *,
-        evidence_dir: Path,
+        evidence_dir: EvidenceReader | Path,
         base_bundle: HarnessBundle,
         validation_feedback: tuple[str, ...] = (),
         attempt: int = 0,

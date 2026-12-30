@@ -8,11 +8,11 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 from tidaltolabs.agent_core.checkpoint import (
@@ -22,7 +22,8 @@ from tidaltolabs.agent_core.checkpoint import (
     validate_runtime_key,
 )
 
-from tidaltolabs.agent_evolve.library import ExperienceLibrary
+from tidaltolabs.agent_evolve._async_utils import maybe_await
+from tidaltolabs.agent_evolve.library import ExperienceLibraryPort
 from tidaltolabs.agent_evolve.target import validate_tenant_scope
 from tidaltolabs.agent_evolve.trace_source import (
     AuthMode,
@@ -103,6 +104,7 @@ class ControlPlaneClientConfig:
     allow_insecure_http: bool = False
     timeout_seconds: float = 30.0
     max_response_bytes: int = 16_777_216
+    default_upload_mode: Literal["base64", "multipart"] = "base64"
 
     def __post_init__(self) -> None:
         validate_internal_base_url(self.base_url, allow_insecure_http=self.allow_insecure_http)
@@ -114,6 +116,10 @@ class ControlPlaneClientConfig:
             raise ValueError("timeout_seconds 必须 > 0")
         if self.max_response_bytes < 1:
             raise ValueError("max_response_bytes 必须 >= 1")
+        if self.default_upload_mode not in ("base64", "multipart"):
+            raise ValueError(
+                f"default_upload_mode 仅支持 'base64' 或 'multipart'，实际为: {self.default_upload_mode!r}"
+            )
 
     def build_headers(
         self,
@@ -176,6 +182,110 @@ def _normalize_eval_summary(eval_summary: Mapping[str, Any] | None) -> dict[str,
     return normalized
 
 
+@runtime_checkable
+class CheckpointPublisher(Protocol):
+    """存储无关的候选 Checkpoint 注册发布窄端口。"""
+
+    async def register_checkpoint(
+        self,
+        *,
+        runtime_key: str,
+        checkpoint_id: str,
+        bundle: Mapping[str, Any] | HarnessBundle,
+        tenant_scope: str = "global",
+        app_version: str = "0.0.0",
+        app_base_commit: str = "",
+        min_code_version: str = "0.0.0",
+        parent_id: str | None = None,
+        origin: str = "harness2_evolve",
+        evolve_run_id: str | None = None,
+        content_sha256: str | None = None,
+        eval_summary: Mapping[str, Any] | None = None,
+        archive_path: str | Path | None = None,
+        archive_bytes: bytes | None = None,
+        archive_uri: str | None = None,
+        archive_sha256: str | None = None,
+        status: Literal["draft", "eval_passed"] = "eval_passed",
+        upload_mode: Literal["base64", "multipart"] | None = None,
+    ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class ReviewFeedbackSyncer(Protocol):
+    """存储无关的人工审阅回执同步窄端口。"""
+
+    async def sync(
+        self,
+        *,
+        since: str | None = None,
+        limit: int | None = None,
+    ) -> ReviewSyncResult: ...
+
+
+@runtime_checkable
+class ReviewSyncStatePort(Protocol):
+    """人工审阅同步游标与去重集合持久化窄端口（同时兼容同步与异步实现）。"""
+
+    def load(self) -> tuple[str | None, set[str]] | Awaitable[tuple[str | None, set[str]]]: ...
+
+    def save(self, since: str | None, processed: set[str]) -> None | Awaitable[None]: ...
+
+
+class FileReviewSyncStateStore:
+    """基于本地 JSON 文件的防软链原子审阅同步状态存储。"""
+
+    def __init__(self, state_path: str | Path) -> None:
+        self.state_path = Path(state_path)
+
+    def load(self) -> tuple[str | None, set[str]]:
+        if self.state_path.is_symlink():
+            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
+        if not self.state_path.is_file():
+            return None, set()
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, set()
+        if not isinstance(raw, Mapping):
+            return None, set()
+        raw_since = raw.get("since")
+        since = str(raw_since) if isinstance(raw_since, str) and raw_since.strip() else None
+        raw_processed = raw.get("processed")
+        processed = (
+            {str(item) for item in raw_processed if isinstance(item, str) and item}
+            if isinstance(raw_processed, list)
+            else set()
+        )
+        return since, processed
+
+    def save(self, since: str | None, processed: set[str]) -> None:
+        if self.state_path.is_symlink():
+            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "since": since,
+                "processed": sorted(processed),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".review_sync_",
+            suffix=".tmp",
+            dir=str(self.state_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, self.state_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
 class RestCheckpointPublisher:
     """向控制面 `POST /internal/evolve/checkpoints` 幂等注册候选 Checkpoint。"""
 
@@ -219,14 +329,18 @@ class RestCheckpointPublisher:
         content_sha256: str | None = None,
         eval_summary: Mapping[str, Any] | None = None,
         archive_path: str | Path | None = None,
+        archive_bytes: bytes | None = None,
         archive_uri: str | None = None,
         archive_sha256: str | None = None,
         status: Literal["draft", "eval_passed"] = "eval_passed",
-        upload_mode: Literal["base64", "multipart"] = "base64",
+        upload_mode: Literal["base64", "multipart"] | None = None,
     ) -> dict[str, Any]:
         """构造对齐 `WorkerCheckpointRegisterBody` 的载荷并幂等注册候选 Checkpoint。"""
-        if upload_mode not in ("base64", "multipart"):
-            raise ValueError(f"upload_mode 仅支持 'base64' 或 'multipart'，实际为: {upload_mode!r}")
+        eff_upload_mode = self.config.default_upload_mode if upload_mode is None else upload_mode
+        if eff_upload_mode not in ("base64", "multipart"):
+            raise ValueError(f"upload_mode 仅支持 'base64' 或 'multipart'，实际为: {eff_upload_mode!r}")
+        if archive_path is not None and archive_bytes is not None:
+            raise ValueError("archive_path 与 archive_bytes 不得同时提供")
 
         clean_rk = validate_runtime_key(runtime_key)
         clean_cid = validate_checkpoint_id(checkpoint_id)
@@ -247,7 +361,15 @@ class RestCheckpointPublisher:
         final_archive_sha = archive_sha256.strip().lower() if archive_sha256 else None
         raw_archive: bytes | None = None
         archive_base64: str | None = None
-        if archive_path is not None:
+        if archive_bytes is not None:
+            raw_archive = bytes(archive_bytes)
+            computed_arch_sha = hashlib.sha256(raw_archive).hexdigest()
+            if final_archive_sha is not None and final_archive_sha != computed_arch_sha:
+                raise ValueError("archive_sha256 与内存归档字节实际 SHA-256 不一致")
+            final_archive_sha = computed_arch_sha
+            if eff_upload_mode == "base64":
+                archive_base64 = base64.b64encode(raw_archive).decode("ascii")
+        elif archive_path is not None:
             path = Path(archive_path)
             if path.is_symlink():
                 raise ValueError(f"archive_path 严禁为符号链接: {path}")
@@ -258,7 +380,7 @@ class RestCheckpointPublisher:
             if final_archive_sha is not None and final_archive_sha != computed_arch_sha:
                 raise ValueError("archive_sha256 与本地归档文件实际 SHA-256 不一致")
             final_archive_sha = computed_arch_sha
-            if upload_mode == "base64":
+            if eff_upload_mode == "base64":
                 archive_base64 = base64.b64encode(raw_archive).decode("ascii")
 
         payload: dict[str, Any] = {
@@ -278,13 +400,13 @@ class RestCheckpointPublisher:
             "archiveSha256": final_archive_sha,
             "status": status,
         }
-        if upload_mode == "base64":
+        if eff_upload_mode == "base64":
             payload["archiveBase64"] = archive_base64
 
         endpoint = validate_endpoint_path(self.endpoint_path)
 
         async def _send(client: httpx.AsyncClient) -> dict[str, Any]:
-            if upload_mode == "multipart":
+            if eff_upload_mode == "multipart":
                 payload_json = json.dumps(payload, ensure_ascii=False)
                 if raw_archive is not None:
                     tmp_req = client.build_request(
@@ -372,11 +494,12 @@ class RestReviewFeedbackSyncer:
     def __init__(
         self,
         config: ControlPlaneClientConfig,
-        library: ExperienceLibrary,
+        library: ExperienceLibraryPort,
         *,
         runtime_key: str,
         tenant_scope: str = "global",
         state_path: str | Path | None = None,
+        state_store: ReviewSyncStatePort | None = None,
         endpoint_path: str = "/internal/evolve/reviews",
         page_limit: int = 50,
         client: httpx.AsyncClient | None = None,
@@ -394,8 +517,18 @@ class RestReviewFeedbackSyncer:
         if page_limit < 1 or page_limit > 200:
             raise ValueError("page_limit 必须在 [1, 200] 区间内")
         self.page_limit = page_limit
-        default_state = library.library_dir / f".review_sync_state_{self.tenant_scope}.json"
-        self.state_path = Path(state_path) if state_path is not None else default_state
+        if state_store is not None:
+            self._state_store: ReviewSyncStatePort = state_store
+            self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        elif state_path is not None:
+            self.state_path = Path(state_path)
+            self._state_store = FileReviewSyncStateStore(self.state_path)
+        elif hasattr(library, "library_dir"):
+            lib_dir = library.library_dir
+            self.state_path = Path(lib_dir) / f".review_sync_state_{self.tenant_scope}.json"
+            self._state_store = FileReviewSyncStateStore(self.state_path)
+        else:
+            raise ValueError("无本地 library_dir 的经验库必须显式注入 state_store 或 state_path")
         self._client = client
         self._clock_fn = clock_fn
 
@@ -407,52 +540,14 @@ class RestReviewFeedbackSyncer:
         )
 
     def _load_state(self) -> tuple[str | None, set[str]]:
-        if self.state_path.is_symlink():
-            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
-        if not self.state_path.is_file():
-            return None, set()
-        try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None, set()
-        if not isinstance(raw, Mapping):
-            return None, set()
-        raw_since = raw.get("since")
-        since = str(raw_since) if isinstance(raw_since, str) and raw_since.strip() else None
-        raw_processed = raw.get("processed")
-        processed = (
-            {str(item) for item in raw_processed if isinstance(item, str) and item}
-            if isinstance(raw_processed, list)
-            else set()
-        )
-        return since, processed
+        if self.state_path is None:
+            raise RuntimeError("当前 syncer 使用外部 state_store，请通过异步 sync() 访问")
+        return FileReviewSyncStateStore(self.state_path).load()
 
     def _save_state(self, since: str | None, processed: set[str]) -> None:
-        if self.state_path.is_symlink():
-            raise ValueError(f"state_path 严禁为符号链接: {self.state_path}")
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {
-                "since": since,
-                "processed": sorted(processed),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            indent=2,
-        )
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".review_sync_",
-            suffix=".tmp",
-            dir=str(self.state_path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp_path, self.state_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        if self.state_path is None:
+            raise RuntimeError("当前 syncer 使用外部 state_store，请通过异步 sync() 访问")
+        FileReviewSyncStateStore(self.state_path).save(since, processed)
 
     @staticmethod
     def _extract_items(parsed: Any) -> list[Mapping[str, Any]]:
@@ -472,7 +567,8 @@ class RestReviewFeedbackSyncer:
         limit: int | None = None,
     ) -> ReviewSyncResult:
         """拉取人工审阅回执，按 `(checkpoint_id, status, reviewed_at)` 去重后写入经验库。"""
-        saved_since, processed = self._load_state()
+        saved_since, processed_raw = await maybe_await(self._state_store.load())
+        processed = set(processed_raw)
         eff_since = since if since is not None else saved_since
         eff_limit = int(limit if limit is not None else self.page_limit)
         if eff_limit < 1 or eff_limit > 200:
@@ -585,17 +681,19 @@ class RestReviewFeedbackSyncer:
             )
             reviewer = str(raw_reviewer).strip() or "human"
 
-            self.library.record_human_review(
-                checkpoint_id,
-                approved=approved,
-                note=note,
-                reviewer=reviewer,
+            await maybe_await(
+                self.library.record_human_review(
+                    checkpoint_id,
+                    approved=approved,
+                    note=note,
+                    reviewer=reviewer,
+                )
             )
             processed.add(dedup_key)
             applied += 1
 
         if items or (eff_since is not None and saved_since != eff_since):
-            self._save_state(next_cursor, processed)
+            await maybe_await(self._state_store.save(next_cursor, processed))
 
         return ReviewSyncResult(
             fetched_count=len(items),
@@ -606,8 +704,12 @@ class RestReviewFeedbackSyncer:
 
 
 __all__ = [
+    "CheckpointPublisher",
     "ControlPlaneClientConfig",
+    "FileReviewSyncStateStore",
     "RestCheckpointPublisher",
     "RestReviewFeedbackSyncer",
+    "ReviewFeedbackSyncer",
     "ReviewSyncResult",
+    "ReviewSyncStatePort",
 ]

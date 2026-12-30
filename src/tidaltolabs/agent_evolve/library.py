@@ -6,11 +6,11 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core.checkpoint import validate_runtime_key
 from tidaltolabs.agent_eval import DEFAULT_VERDICT_MARKERS
@@ -109,6 +109,39 @@ class HumanReviewEntry:
             "reviewer": self.reviewer,
             "created_at": self.created_at,
         }
+
+
+@runtime_checkable
+class ExperienceLibraryPort(Protocol):
+    """存储无关的跨代经验库窄端口（同时兼容本地文件与内存/状态存储实现）。"""
+
+    def record_entry(self, entry: ExperienceEntry) -> Any: ...
+
+    def record_no_entry(
+        self,
+        *,
+        domain: str,
+        checkpoint_id: str,
+        epoch_id: str,
+        reason: str = "证据不足以归纳可复用经验",
+    ) -> str | Awaitable[str]: ...
+
+    def record_human_review(
+        self,
+        checkpoint_id: str,
+        approved: bool,
+        note: str,
+        *,
+        domain: str | None = None,
+        reviewer: str = "human",
+    ) -> HumanReviewEntry | Awaitable[HumanReviewEntry]: ...
+
+    def render_index_markdown(self, *, max_items_per_domain: int = 8) -> str | Awaitable[str]: ...
+
+    def list_entries(
+        self,
+        domain: str | None = None,
+    ) -> list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]: ...
 
 
 class ExperienceLibrary:
@@ -352,8 +385,17 @@ class ExperienceLibrary:
             raise
         return True
 
-    def rebuild_index(self, *, max_items_per_domain: int = 8) -> Path:
-        """动态重建轻量摘要索引 `INDEX.md`（全字段清洗并原子自愈存量 JSONL）。"""
+    def list_entries(self, domain: str | None = None) -> list[dict[str, Any]]:
+        """列出指定领域（或全部领域）的四态因果反思条目。"""
+        if domain is not None:
+            return self.read_entries(domain)
+        items: list[dict[str, Any]] = []
+        for dom in self.list_domains():
+            items.extend(self.read_entries(dom))
+        return items
+
+    def render_index_markdown(self, *, max_items_per_domain: int = 8) -> str:
+        """动态渲染轻量摘要索引 Markdown（零磁盘写入，供证据快照复用）。"""
         lines: list[str] = [
             f"# ExperienceLibrary 索引（`{self._clean(self.runtime_key)}`）",
             "",
@@ -367,9 +409,6 @@ class ExperienceLibrary:
             raw_domain_dir = self.library_dir / _validate_domain(domain)
             if raw_domain_dir.is_symlink():
                 raise ValueError(f"经验库领域目录严禁为符号链接: {raw_domain_dir}")
-            if self.sanitize_verdict_markers and self.verdict_markers:
-                for filename in ("entries.jsonl", "human_reviews.jsonl", "no_entry_log.jsonl"):
-                    self._heal_jsonl_file(raw_domain_dir / filename)
             entries = self.read_entries(domain)
             reviews = self.read_human_reviews(domain)
             no_entries = self.read_no_entry_records(domain)
@@ -396,6 +435,18 @@ class ExperienceLibrary:
                 short_note = self._clean(str(rev.get("note", ""))).replace("\n", " ")[:100]
                 lines.append(f"- [HUMAN:{tag}] `{clean_ckpt}` ({clean_reviewer}): {short_note}")
             lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def rebuild_index(self, *, max_items_per_domain: int = 8) -> Path:
+        """动态重建轻量摘要索引 `INDEX.md`（全字段清洗并原子自愈存量 JSONL）。"""
+        for domain in self.list_domains():
+            raw_domain_dir = self.library_dir / _validate_domain(domain)
+            if raw_domain_dir.is_symlink():
+                raise ValueError(f"经验库领域目录严禁为符号链接: {raw_domain_dir}")
+            if self.sanitize_verdict_markers and self.verdict_markers:
+                for filename in ("entries.jsonl", "human_reviews.jsonl", "no_entry_log.jsonl"):
+                    self._heal_jsonl_file(raw_domain_dir / filename)
+        rendered = self.render_index_markdown(max_items_per_domain=max_items_per_domain)
 
         index_path = self.library_dir / "INDEX.md"
         if index_path.is_symlink():
@@ -404,7 +455,7 @@ class ExperienceLibrary:
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines).rstrip() + "\n")
+                fh.write(rendered)
             os.replace(tmp_path, index_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -450,6 +501,7 @@ __all__ = [
     "AttributionStatus",
     "ExperienceEntry",
     "ExperienceLibrary",
+    "ExperienceLibraryPort",
     "HumanReviewEntry",
     "NO_ENTRY_SENTINEL",
     "VALID_ATTRIBUTIONS",

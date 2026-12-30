@@ -36,6 +36,7 @@ from tidaltolabs.agent_llm import TokenUsage
 from tidaltolabs.agent_evolve.archive import CheckpointArchiver
 from tidaltolabs.agent_evolve.engine import EvolveConfig, EvolveEngine, EvolveProposal, ProposalDimension
 from tidaltolabs.agent_evolve.epoch_git import EpochGitWorkspace
+from tidaltolabs.agent_evolve.evidence import EvidenceReader
 from tidaltolabs.agent_evolve.library import ExperienceLibrary
 from tidaltolabs.agent_evolve.target import (
     ProbeResult,
@@ -232,7 +233,7 @@ class DemoProposalGenerator:
         self,
         dimension: ProposalDimension,
         *,
-        evidence_dir: Path,
+        evidence_dir: EvidenceReader | Path,
         base_bundle: HarnessBundle,
         validation_feedback: tuple[str, ...] = (),
         attempt: int = 0,
@@ -310,6 +311,7 @@ async def run_demo() -> dict[str, Any]:
         assert target_v1.side_effects == [], "写工具未被 ShadowWriteInterceptor 拦截！"
         assert outcome.result.total_shadow_interceptions >= 2
         assert outcome.result.archive_result is not None
+        assert outcome.result.archive_result.archive_path is not None
 
         verify_res = CheckpointArchiver().verify(outcome.result.archive_result.archive_path)
         assert verify_res.ok
